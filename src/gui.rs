@@ -335,6 +335,8 @@ fn worker_loop(shared: Arc<Mutex<Shared>>, rx: mpsc::Receiver<Cmd>) {
     let mut last_state: Option<srun::NetState> = None;
     let mut fail: u64 = 0;
     let mut next_check = 0u128;
+    // DNS 修复周期自检: 启动 60s 后首检, 之后每 6h(学校换 IP 的自动跟进)
+    let mut next_dns = now_ms() + 60_000;
     loop {
         // 1) 消费 UI 命令
         match rx.try_recv() {
@@ -450,6 +452,16 @@ fn worker_loop(shared: Arc<Mutex<Shared>>, rx: mpsc::Receiver<Cmd>) {
                         }
                         // 不写 last_state: 让下一周期把状态变化记进日志(否则恢复过程静默)
                     }
+                }
+            }
+        }
+        // 3) DNS 修复周期自检(仅勾选时; 6h 一次, 健康=零动作)
+        if now_ms() >= next_dns {
+            next_dns = now_ms() + 6 * 3600 * 1000;
+            let enabled = shared.lock().unwrap().cfg.dns_fix;
+            if enabled {
+                if let Some(msg) = crate::dnsfix::periodic_check() {
+                    push_log(&msg);
                 }
             }
         }

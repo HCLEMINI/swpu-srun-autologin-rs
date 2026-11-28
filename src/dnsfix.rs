@@ -324,6 +324,44 @@ pub fn parse_and_check(ip: &str) -> bool {
     !is_private_v4(ip)
 }
 
+/// 周期自检(GUI/headless 每 6h 调一次): 固定 IP 的 443 仍可达则零动作;
+/// 失效 → 查公共 DNS 新 IP → 变了就提权更新(学校换 IP 的自动化)。
+/// 返回 Some(日志) 表示发生了动作或异常, None = 健康无操作
+pub fn periodic_check() -> Option<String> {
+    // 条目缺失(被人清了 hosts) → 直接重应用
+    let pinned = match pinned_ip() {
+        Some(ip) => ip,
+        None => {
+            return match apply() {
+                Ok(ip) => Some(format!("✓ DNS修复条目丢失, 已重新固定: {HOST} → {ip}")),
+                Err(e) => Some(format!("⚠ DNS修复重应用失败: {}", e)),
+            }
+        }
+    };
+    // 443 可达性探测(3s 超时); 可达 = 健康, 什么都不做
+    let addr = format!("{}:443", pinned);
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        if std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(3)).is_ok() {
+            return None;
+        }
+    }
+    // 不可达 → 查公共 DNS(失败=无外网, 静默跳过下次再试)
+    let new = query_public_ip().ok()?;
+    if new == pinned {
+        return Some(format!(
+            "⚠ DNS修复: 固定 IP {} 的 443 不可达, 但公共 DNS 仍返回它(可能学校服务故障), 暂不改动",
+            pinned
+        ));
+    }
+    match apply() {
+        Ok(ip) => Some(format!(
+            "🔄 学校公网 IP 已变更: {} → {}, hosts 已更新并验证",
+            pinned, ip
+        )),
+        Err(e) => Some(format!("⚠ DNS修复更新失败: {} (仍固定 {})", e, pinned)),
+    }
+}
+
 /// 状态行(GUI 启动日志用); 未启用返回 None
 pub fn status() -> Option<String> {
     pinned_ip().map(|ip| format!("DNS修复: {} 已固定 → {} (勾选可由程序托管)", HOST, ip))
