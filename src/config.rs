@@ -23,6 +23,9 @@ pub struct Config {
     /// 进程守护: 异常退出(非手动关闭/非关机)自动重启
     #[serde(default = "d_guard")]
     pub guard: bool,
+    /// 校园邮箱 DNS 修复: 把 mail.swpu.edu.cn 公网 IP 固定进 hosts(校园 DNS 会返回路由不到的内网 IP)
+    #[serde(default)]
+    pub dns_fix: bool,
 }
 
 fn d_server() -> String {
@@ -55,6 +58,7 @@ impl Default for Config {
             check_interval: d_interval(),
             wifi_ssid: d_wifi_ssid(),
             guard: d_guard(),
+            dns_fix: false,
         }
     }
 }

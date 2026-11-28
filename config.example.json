@@ -6,5 +6,6 @@
   "domain": "@yd",
   "check_interval": 20,
   "wifi_ssid": "SWPU-EDU",
-  "guard": true
+  "guard": true,
+  "dns_fix": false
 }

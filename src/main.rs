@@ -249,6 +249,17 @@ fn cmd_selftest() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // DNS 修复子模式: 由 --dnsfix runas 提权重入调用, 写/清 hosts 后立即退出
+    if let Some(i) = args.iter().position(|a| a == "--dnsfix-install") {
+        let ip = args.get(i + 1).cloned().unwrap_or_default();
+        if crate::dnsfix::parse_and_check(&ip) {
+            std::process::exit(crate::dnsfix::install_child(&ip));
+        }
+        std::process::exit(2);
+    }
+    if args.iter().any(|a| a == "--dnsfix-remove") {
+        std::process::exit(crate::dnsfix::remove_child());
+    }
     // 看门狗模式: srun --watchdog <pid> [--headless] —— 守护指定进程, 异常退出自动重启
     if let Some(i) = args.iter().position(|a| a == "--watchdog") {
         let pid: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -278,6 +289,7 @@ fn main() {
 }
 
 mod autostart;
+mod dnsfix;
 mod guard;
 mod gui;
 mod logger;

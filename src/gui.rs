@@ -209,6 +209,7 @@ const ID_LOG: i32 = 110;
 const ID_CHK_AUTO: i32 = 111;
 const ID_WIFI: i32 = 112;
 const ID_CHK_GUARD: i32 = 113;
+const ID_CHK_DNS: i32 = 114;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_TIMER_POLL: usize = 1;
@@ -784,6 +785,7 @@ fn save_settings(hwnd: HWND) {
             .to_string();
         let wifi_ssid = get_text(GetDlgItem(hwnd, ID_WIFI)).trim().to_string();
         let guard = SendMessageW(GetDlgItem(hwnd, ID_CHK_GUARD), BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
+        let dns_fix = SendMessageW(GetDlgItem(hwnd, ID_CHK_DNS), BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
         let cfg = Config {
             server: if server.is_empty() { "172.16.245.50".into() } else { server },
             ac_id: "1".into(),
@@ -793,6 +795,7 @@ fn save_settings(hwnd: HWND) {
             check_interval: interval,
             wifi_ssid,
             guard,
+            dns_fix,
         };
         let _ = config::save(&cfg);
         let mut was_manual = false;
@@ -817,6 +820,19 @@ fn save_settings(hwnd: HWND) {
             crate::guard::spawn(false);
         } else {
             crate::guard::stop();
+        }
+        // 校园邮箱DNS修复(需提权; 幂等: IP 无变化时零提权跳过)
+        if dns_fix {
+            push_log("DNS修复: 查询学校公网 IP 中…");
+            match crate::dnsfix::apply() {
+                Ok(ip) => push_log(&format!("✓ DNS修复生效: mail.swpu.edu.cn → {} (解析已验证)", ip)),
+                Err(e) => push_log(&format!("⚠ DNS修复失败: {} (hosts 未改动)", e)),
+            }
+        } else if crate::dnsfix::has_block() {
+            match crate::dnsfix::remove() {
+                Ok(()) => push_log("✓ DNS修复已移除, mail.swpu.edu.cn 恢复系统默认解析"),
+                Err(e) => push_log(&format!("⚠ DNS修复移除失败: {}", e)),
+            }
         }
     }
 }
@@ -904,6 +920,7 @@ fn create_controls(hwnd: HWND) {
         mk("EDIT", "SWPU-EDU", ID_WIFI, edit, 78, 212, 236, 24);
         mk("STATIC", "(留空=不自动连WiFi)", 0, label, 322, 216, 118, 20);
         mk("BUTTON", "进程守护(异常退出后自动重启)", ID_CHK_GUARD, btn | BS_AUTOCHECKBOX as u32, 16, 244, 230, 22);
+        mk("BUTTON", "校园邮箱DNS修复", ID_CHK_DNS, btn | BS_AUTOCHECKBOX as u32, 252, 244, 180, 22);
 
         // 分组 3: 运行日志(等宽字体, 配淡灰底)
         let g3 = mk("BUTTON", "运行日志", 0, group, 8, 288, 438, 272);
@@ -939,6 +956,12 @@ pub fn run() -> ! {
         push_log("🛡 由进程守护自动重启");
     } else if shared.lock().unwrap().cfg.guard {
         crate::guard::spawn(false);
+    }
+    // DNS 修复状态留痕(只读日志, 不提权; 与勾选不符时提示重新保存)
+    if let Some(s) = crate::dnsfix::status() {
+        push_log(&s);
+    } else if shared.lock().unwrap().cfg.dns_fix {
+        push_log("⚠ 已勾选DNS修复但 hosts 无条目, 点[保存设置]重新应用");
     }
 
     unsafe {
@@ -992,6 +1015,8 @@ pub fn run() -> ! {
             SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTO), BM_SETCHECK, chk, 0);
             let g = if cfg.guard { BST_CHECKED as WPARAM } else { 0 };
             SendMessageW(GetDlgItem(hwnd, ID_CHK_GUARD), BM_SETCHECK, g, 0);
+            let d = if cfg.dns_fix { BST_CHECKED as WPARAM } else { 0 };
+            SendMessageW(GetDlgItem(hwnd, ID_CHK_DNS), BM_SETCHECK, d, 0);
         }
         init_tray_icons();
         add_tray(hwnd);

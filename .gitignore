@@ -21,3 +21,6 @@ Desktop.ini
 # ── 本地备份归档(不属项目) ──
 .git.zip
 .git.zip.fp
+
+# ── 本机工具链配置(编译产物重定向到 E:/build-cache) ──
+.cargo/
