@@ -116,6 +116,12 @@ fn run_headless() -> ! {
     });
     let mut last_state: Option<srun::NetState> = None;
     let mut fail = 0u32;
+    // DNS 修复周期自检: 启动 60s 后首检, 之后每 6h
+    let mut next_dns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+        + 60_000;
     loop {
         let (st, sip) = srun::probe(&cfg.server);
         if last_state != Some(st) {
@@ -182,6 +188,19 @@ fn run_headless() -> ! {
         // 退避: 连续失败逐步拉长; 短跟进场景(ok 未验证上=5s / 会话残留=10s)覆盖之
         let iv = wait_override
             .unwrap_or_else(|| std::cmp::min(180u64, cfg.check_interval.max(5) * (fail as u64 + 1)));
+        // DNS 修复周期自检(仅勾选时; 健康=零动作)
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if now_ms >= next_dns {
+            next_dns = now_ms + 6 * 3600 * 1000;
+            if cfg.dns_fix {
+                if let Some(msg) = crate::dnsfix::periodic_check() {
+                    hlog(&msg);
+                }
+            }
+        }
         std::thread::sleep(std::time::Duration::from_secs(iv));
     }
 }
