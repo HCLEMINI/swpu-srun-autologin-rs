@@ -61,11 +61,16 @@ srun.exe --headless     # 无界面服务(后台常驻连网)
 
 ```
 ├── src/            # main/crypto/http/srun/config/gui/wifi/shutdown/autostart/logger
+├── docs/           # 排查记录(宿舍有线路由器等)
 ├── release/        # 成品 srun.exe(运行时需同目录 config.json)
 ├── build.bat       # 一键构建
 ├── config.example.json
 ├── LICENSE / README.md
 ```
+
+## 排查记录
+
+- [宿舍有线 + 路由器「登录成功但没网」（2026-12）](docs/宿舍有线路由器排查记录.md)：路由器 WAN 用 PPPoE 拨号会被学校的域准入系统 `172.16.245.33` 拦截，**改成 DHCP 即可**。含两条线路对照测试过程、`172.16.245.33` 与 `logon.exe` 的分析、小米路由器本地 API。
 
 ## 免责声明
 
