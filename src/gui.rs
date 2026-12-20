@@ -1,148 +1,66 @@
-//! Win32 原生 GUI + 托盘 + 后台监控(零 GUI 框架, 保持二进制极小)
-//! 布局: 状态行[●状态][连接][断开][检测] / 账号 / 密码 / 线路·服务器 / 间隔·自启 / WiFi / 保存 / 日志
+//! windui 0.40.0 界面 + 系统托盘 + 后台监控线程
+//!
+//! 功能与旧 Win32 原生 GUI 完全一致：状态显示 / 连接 / 断开 / 立即检测 /
+//! 账号与线路 / 间隔·自启·守护·DNS修复·WiFi / 运行日志 / 托盘最小化 / 关机注销。
+//!
+//! 性能取舍（面向 <10MB 私有内存）：
+//! - 使用 vendored windui 的「单缓冲软件光栅」补丁（省掉一份整窗后备缓冲）
+//! - UI 缩放封顶 125%（高分屏下把物理像素帧缓冲压到约一半）
+//! - 固定窗口尺寸（不提供最大化），帧缓冲大小恒定
+//! - 不主动聚焦任何输入框（避免启动即加载中文输入法 TSF，约省 6MB）
+//! - 自绘日志视图按行裁剪绘制，只复制最近 6 万字日志
+//! - 内存读数 1 秒采样一次，读数字面变化才触发重绘
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::cell::{Cell, RefCell};
+use std::ops::Deref;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetDC,
-    GetStockObject, HBRUSH, LOGFONTW, ReleaseDC, SetBitmapBits, SetTextColor, UpdateWindow,
-    WHITE_BRUSH, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windui::core::{EventCtx, Widget};
+use windui::event::{Event, Key, MouseButton, PointerKind};
+use windui::geometry::{Color, Insets, Rect, Size};
+use windui::prelude::*;
+use windui::render::{Canvas, Paint};
+use windui::style::Style;
+use windui::text::{TextEngine, TextStyle};
 
 use crate::config;
 use crate::config::Config;
 use crate::srun::{self, SrunClient};
 use crate::wifi;
 
-/// COLORREF: 0x00BBGGRR
-fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+// ------------------------------------------------------------------ //
+//  调色板（Cobalt & Porcelain）
+// ------------------------------------------------------------------ //
+const C_BG: u32 = 0xE9F0F9;
+const C_WHITE: u32 = 0xFFFFFF;
+const C_TEXT: u32 = 0x0F172A;
+const C_SUBTEXT: u32 = 0x5B6B82;
+const C_MUTED: u32 = 0x8496AE;
+const C_ACCENT: u32 = 0x2563EB;
+const C_ACCENT_SOFT: u32 = 0xDBEAFE;
+const C_TAB_BG: u32 = 0xEDF4FC;
+const C_CARD_BORDER: u32 = 0xD3DFEF;
+const C_LINE: u32 = 0xE3ECF8;
+const C_LOG_BG: u32 = 0xF6F9FD;
+const C_ONLINE: u32 = 0x2E8B57;
+const C_OFFLINE: u32 = 0xC0392B;
+const C_BUSY: u32 = 0xE08A00;
+const C_OTHER: u32 = 0x2F6FDE;
+const C_GRAY: u32 = 0x8899AA;
+
+fn color(hex: u32) -> Color {
+    Color::hex(hex)
+}
+
+fn paint(hex: u32) -> Paint {
+    Paint::fill(Color::hex(hex))
 }
 
 // ------------------------------------------------------------------ //
-//  状态托盘图标: 纯代码生成圆形图标(灰=检测中 / 绿=已连接 / 红=无网络 / 橙=连接中 / 蓝=其他网络)
-// ------------------------------------------------------------------ //
-const ICON_COLORS: [u32; 5] = [0xFF888888, 0xFF2E8B57, 0xFFC0392B, 0xFFE08A00, 0xFF2F6FDE];
-// HICON=*mut c_void 非 Send/Sync, 故存 isize 再转换
-static TRAY_ICONS: OnceLock<[isize; 5]> = OnceLock::new();
-
-fn tray_icon(idx: usize) -> HICON {
-    TRAY_ICONS
-        .get()
-        .map(|a| a[idx] as HICON)
-        .unwrap_or(std::ptr::null_mut())
-}
-
-fn status_icon_idx(status: Status) -> usize {
-    match status {
-        Status::Online => 1,
-        Status::Offline => 2,
-        Status::Busy => 3,
-        Status::OtherNet => 4,
-    }
-}
-
-/// 生成 32x32 ARGB 圆形图标(抗锯齿边缘, 预乘 alpha)
-unsafe fn make_status_icon(color: u32) -> HICON {
-    const S: i32 = 32;
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = S;
-    bmi.bmiHeader.biHeight = -S; // 自上而下
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    let hdc = GetDC(std::ptr::null_mut());
-    let mut bits: *mut c_void = std::ptr::null_mut();
-    let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-    ReleaseDC(std::ptr::null_mut(), hdc);
-    if hbmp.is_null() || bits.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (S * S) as usize);
-    let (r_in, r_out) = (13.0f64, 14.5f64);
-    let center = (S as f64 - 1.0) / 2.0;
-    let (cr, cg, cb) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
-    for y in 0..S {
-        for x in 0..S {
-            let dx = x as f64 - center;
-            let dy = y as f64 - center;
-            let d = (dx * dx + dy * dy).sqrt();
-            let alpha = if d <= r_in {
-                1.0
-            } else if d < r_out {
-                1.0 - (d - r_in) / (r_out - r_in)
-            } else {
-                0.0
-            };
-            if alpha <= 0.0 {
-                px[(y * S + x) as usize] = 0;
-            } else {
-                let a = (alpha * 255.0).round() as u32;
-                // 预乘 alpha; u32 内存序 = BGRA
-                px[(y * S + x) as usize] = (a << 24)
-                    | ((cr * a / 255) << 16)
-                    | ((cg * a / 255) << 8)
-                    | (cb * a / 255);
-            }
-        }
-    }
-
-    // 1bpp 掩码位图(全 1)
-    let hbmp_mask = CreateBitmap(S, S, 1, 1, std::ptr::null());
-    let mask_buf = vec![0xFFu8; ((S * S) / 8 + 8) as usize];
-    SetBitmapBits(hbmp_mask, mask_buf.len() as u32, mask_buf.as_ptr() as *const c_void);
-
-    let mut ii: ICONINFO = std::mem::zeroed();
-    ii.fIcon = 1;
-    ii.hbmColor = hbmp;
-    ii.hbmMask = hbmp_mask;
-    let hicon = CreateIconIndirect(&ii);
-    DeleteObject(hbmp);
-    DeleteObject(hbmp_mask);
-    hicon
-}
-
-fn init_tray_icons() {
-    let icons = unsafe {
-        [
-            make_status_icon(ICON_COLORS[0]),
-            make_status_icon(ICON_COLORS[1]),
-            make_status_icon(ICON_COLORS[2]),
-            make_status_icon(ICON_COLORS[3]),
-            make_status_icon(ICON_COLORS[4]),
-        ]
-    };
-    let _ = TRAY_ICONS.set(icons.map(|h| h as isize));
-}
-
-fn destroy_tray_icons() {
-    if let Some(icons) = TRAY_ICONS.get() {
-        unsafe {
-            for &i in icons {
-                let h = i as HICON;
-                if !h.is_null() {
-                    DestroyIcon(h);
-                }
-            }
-        }
-    }
-}
-
-// ------------------------------------------------------------------ //
-//  共享状态 / 命令通道
+//  共享状态 / 命令通道（后台线程与 UI 线程之间）
 // ------------------------------------------------------------------ //
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
@@ -157,13 +75,15 @@ pub enum Cmd {
     Check,
     Login,
     Logout,
+    #[allow(dead_code)]
     Reload,
 }
 
 pub struct Shared {
-    /// 完整日志文本(内存维护, 定时器用 WM_SETTEXT 整段写入只读框)
+    /// 完整日志文本(内存维护, 自绘日志视图按行读取)
     pub log_text: String,
-    pub log_dirty: bool,
+    /// 日志版本号: 每次 push_log 自增, UI 定时轮询据此判断是否需要重绘
+    pub log_rev: u64,
     pub status: Status,
     pub cfg: Config,
     /// 用户手动[断开]后暂停自动重连 —— 直到点[连接]/保存设置/检测到已在线才恢复。
@@ -175,79 +95,16 @@ pub struct Shared {
 
 static SHARED: OnceLock<Arc<Mutex<Shared>>> = OnceLock::new();
 static CMD_TX: OnceLock<mpsc::Sender<Cmd>> = OnceLock::new();
-static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
 
-fn w(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn hwnd_main() -> HWND {
-    HWND_MAIN.load(Ordering::SeqCst) as HWND
-}
+const DOMAINS: [&str; 5] = ["@yd", "@ydyx", "@dxwx", "@stu", "@tch"];
+const DOMAIN_NAMES: [&str; 5] = ["移动无线 · @yd", "移动有线 · @ydyx", "电信 · @dxwx", "学生 · @stu", "教师 · @tch"];
+const DOMAIN_SHORT: [&str; 5] = ["移动无线", "移动有线", "电信", "学生", "教师"];
 
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
-}
-
-// ------------------------------------------------------------------ //
-//  控件 ID
-// ------------------------------------------------------------------ //
-const ID_STATUS: i32 = 100;
-const ID_USER: i32 = 101;
-const ID_PWD: i32 = 102;
-const ID_DOMAIN: i32 = 103;
-const ID_SERVER: i32 = 104;
-const ID_INTERVAL: i32 = 105;
-const ID_BTN_CONN: i32 = 106;
-const ID_BTN_DISC: i32 = 107;
-const ID_BTN_CHECK: i32 = 108;
-const ID_BTN_SAVE: i32 = 109;
-const ID_LOG: i32 = 110;
-const ID_CHK_AUTO: i32 = 111;
-const ID_WIFI: i32 = 112;
-const ID_CHK_GUARD: i32 = 113;
-const ID_CHK_DNS: i32 = 114;
-
-const WM_TRAY: u32 = WM_APP + 1;
-const WM_TIMER_POLL: usize = 1;
-
-const TRAY_SHOW: i32 = 2001;
-const TRAY_QUIT: i32 = 2002;
-
-const DOMAINS: [&str; 5] = ["@yd", "@ydyx", "@dxwx", "@stu", "@tch"];
-const DOMAIN_NAMES: [&str; 5] = ["移动无线", "移动有线", "电信", "学生", "教师"];
-
-// ------------------------------------------------------------------ //
-//  工具
-// ------------------------------------------------------------------ //
-fn set_text(hwnd: HWND, s: &str) {
-    unsafe { SetWindowTextW(hwnd, w(s).as_ptr()) };
-}
-
-fn get_text(hwnd: HWND) -> String {
-    unsafe {
-        let mut buf = vec![0u16; 1024];
-        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 1024);
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-}
-
-/// 将内存中的完整日志写入只读 EDIT 框(WM_SETTEXT 对只读框可靠; EM_REPLACESEL 对 ES_READONLY 不生效)
-fn flush_log(text: &str) {
-    unsafe {
-        let log_hwnd = GetDlgItem(hwnd_main(), ID_LOG);
-        if log_hwnd.is_null() {
-            return;
-        }
-        SendMessageW(log_hwnd, WM_SETTEXT, 0, w(text).as_ptr() as LPARAM);
-        // 滚动到底部
-        let len = SendMessageW(log_hwnd, WM_GETTEXTLENGTH, 0, 0);
-        SendMessageW(log_hwnd, EM_SETSEL, len as WPARAM, len as LPARAM);
-        SendMessageW(log_hwnd, EM_SCROLLCARET, 0, 0);
-    }
 }
 
 fn client_from_cfg(cfg: &Config) -> SrunClient {
@@ -260,7 +117,7 @@ fn client_from_cfg(cfg: &Config) -> SrunClient {
     }
 }
 
-/// 本地时间(年-月-日 时:分:秒)—— 之前用 UTC 有 8 小时时差; 加日期因日志跨天难分辨
+/// 本地时间(年-月-日 时:分:秒)
 fn local_time() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -278,8 +135,8 @@ pub(crate) fn push_log(msg: &str) {
     let line = format!("{}  {}", local_time(), msg);
     if let Some(s) = SHARED.get() {
         if let Ok(mut g) = s.lock() {
-            // ⚠ Win32 EDIT 控件只认 \r\n 换行, 单 \n 会显示成方块/不换行
-            g.log_text.push_str(&format!("{}\r\n", line));
+            g.log_text.push('\n');
+            g.log_text.push_str(&line);
             // 截断: 只保留最近约 6 万字符(约 800 行)
             if g.log_text.len() > 60_000 {
                 let mut cut = g.log_text.len() - 60_000;
@@ -289,7 +146,7 @@ pub(crate) fn push_log(msg: &str) {
                 }
                 g.log_text = g.log_text[cut..].to_string();
             }
-            g.log_dirty = true;
+            g.log_rev = g.log_rev.wrapping_add(1);
         }
     }
     // 同步落盘: 关机注销等事件进程随关机消亡, 只有文件日志事后可查
@@ -305,7 +162,7 @@ fn set_status(s: Status) {
 }
 
 // ------------------------------------------------------------------ //
-//  后台监控线程
+//  后台监控线程（与旧版逻辑一致）
 // ------------------------------------------------------------------ //
 /// NetState → 界面状态
 fn status_of(st: srun::NetState) -> Status {
@@ -316,8 +173,7 @@ fn status_of(st: srun::NetState) -> Status {
     }
 }
 
-/// 探测(包一层 srun::probe): 在线时同步判定会话介质,
-/// 供状态行「已连接(有线/无线)」显示 —— 线路后缀仍由用户手动选
+/// 探测(包一层 srun::probe): 在线时同步判定会话介质
 fn probe(server: &str) -> srun::NetState {
     let (st, ip) = srun::probe(server);
     if st == srun::NetState::Authenticated {
@@ -472,10 +328,6 @@ fn worker_loop(shared: Arc<Mutex<Shared>>, rx: mpsc::Receiver<Cmd>) {
 /// 关机/注销时提前退出登录(异步线程, 只发一次)
 static SHUTDOWN_LOGOUT_DONE: AtomicBool = AtomicBool::new(false);
 
-/// "TaskbarCreated" 广播消息 ID(RegisterWindowMessageW 返回值, 全系统唯一)。
-/// Explorer 重启或任务栏重建后, 所有托盘图标都被清空并广播此消息, 程序必须重新注册。
-static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-
 fn fire_shutdown_logout() {
     if SHUTDOWN_LOGOUT_DONE.swap(true, Ordering::SeqCst) {
         return;
@@ -529,456 +381,1193 @@ fn do_login(cfg: &Config) -> srun::LoginOutcome {
 }
 
 // ------------------------------------------------------------------ //
-//  托盘
+//  进程私有内存（与任务管理器/GetProcessMemoryInfo 的 PagefileUsage 一致）
 // ------------------------------------------------------------------ //
-/// 注册托盘图标, 返回是否成功。
-/// Explorer 的通知区域可能尚未就绪(登录瞬间被任务计划拉起), NIM_ADD 会失败,
-/// 旧版忽略返回值导致此后整个进程生命周期都没有图标, 因此必须由调用方重试。
-unsafe fn add_tray(hwnd: HWND) -> bool {
-    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
-    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    nid.uCallbackMessage = WM_TRAY;
-    // 初始: 灰色(检测中)
-    nid.hIcon = tray_icon(0);
-    if nid.hIcon.is_null() {
-        nid.hIcon = LoadIconW(GetModuleHandleW(std::ptr::null()), IDI_APPLICATION);
+fn private_mb() -> f64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            pmc.PagefileUsage as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
     }
-    set_tip(&mut nid, "校园网登录 · 检测中");
-    Shell_NotifyIconW(NIM_ADD, &nid) != 0
 }
 
-/// 后台重试注册托盘(最多约 20 秒), 不阻塞消息循环;
-/// 成功后由 500ms 定时器的 NIM_MODIFY 自动刷成真实状态图标。
-fn spawn_tray_retry(hwnd: HWND) {
-    let raw = hwnd as usize;
-    std::thread::spawn(move || unsafe {
-        let hwnd = raw as HWND;
-        for _ in 0..40 {
-            if add_tray(hwnd) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        push_log("⚠ 托盘图标注册失败: 桌面通知区域未就绪");
-    });
-}
+// ------------------------------------------------------------------ //
+//  UI 响应式模型（全部在 UI 线程，Rc 共享）
+// ------------------------------------------------------------------ //
+#[derive(Clone)]
+struct Ui(Rc<UiInner>);
 
-unsafe fn remove_tray(hwnd: HWND) {
-    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
-}
-
-unsafe fn set_tip(nid: &mut NOTIFYICONDATAW, tip: &str) {
-    let mut buf = [0u16; 128];
-    let chars = tip.encode_utf16().take(127);
-    for (i, c) in chars.enumerate() {
-        buf[i] = c;
+impl Deref for Ui {
+    type Target = UiInner;
+    fn deref(&self) -> &UiInner {
+        &self.0
     }
-    nid.szTip = buf;
 }
 
-unsafe fn show_menu(hwnd: HWND) {
-    let menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, TRAY_SHOW as usize, w("显示窗口").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, TRAY_QUIT as usize, w("退出").as_ptr());
-    SetForegroundWindow(hwnd);
-    let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
-    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
-    DestroyMenu(menu);
+struct UiInner {
+    // 表单信号（与输入框/下拉框/复选框双向绑定）
+    f_user: Signal<String>,
+    f_pwd: Signal<String>,
+    f_server: Signal<String>,
+    f_interval: Signal<String>,
+    f_wifi: Signal<String>,
+    f_domain: Signal<usize>,
+    f_auto: Signal<bool>,
+    f_guard: Signal<bool>,
+    f_dns: Signal<bool>,
+    // 关于对话框
+    about_open: Signal<bool>,
+    // 状态卡文字（只在状态/介质/手动断开/保存设置变化时写）
+    status_text: Signal<String>,
+    status_sub: Signal<String>,
+    // 后台状态快照（供自绘控件读取）
+    status: Cell<Status>,
+    medium: Cell<crate::netinfo::Medium>,
+    manual: Cell<bool>,
+    // 已同步的日志版本
+    log_seen_rev: Cell<u64>,
+    // 进程私有内存（MB）
+    mem_mb: Cell<f64>,
 }
 
-// ------------------------------------------------------------------ //
-//  窗口过程
-// ------------------------------------------------------------------ //
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_COMMAND => {
-            let id = (wparam & 0xFFFF) as i32;
-            match id {
-                ID_BTN_CONN => {
-                    // 线路以界面当前所选为准: 只改下拉框不点[保存设置]时也立即生效
-                    // (历史坑: 登录用的是已保存配置, 用户以为切了线路实际没切)
-                    let sel = SendMessageW(GetDlgItem(hwnd, ID_DOMAIN), CB_GETCURSEL, 0, 0);
-                    if let Some(d) = DOMAINS.get(sel as usize).copied() {
-                        let changed = SHARED
-                            .get()
-                            .and_then(|s| s.lock().ok())
-                            .map(|mut g| {
-                                if g.cfg.domain != d {
-                                    g.cfg.domain = d.to_string();
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                        if changed {
-                            // 落盘用 shared 里的完整 cfg, 不读界面其他输入框(避免存进未完成的编辑)
-                            if let Some(s) = SHARED.get() {
-                                if let Ok(g) = s.lock() {
-                                    let _ = config::save(&g.cfg);
-                                }
-                            }
-                            push_log(&format!("线路已切换: {}", d));
-                        }
-                    }
-                    if let Some(tx) = CMD_TX.get() {
-                        let _ = tx.send(Cmd::Login);
-                    }
-                }
-                ID_BTN_DISC => {
-                    if let Some(tx) = CMD_TX.get() {
-                        let _ = tx.send(Cmd::Logout);
-                    }
-                }
-                ID_BTN_CHECK => {
-                    if let Some(tx) = CMD_TX.get() {
-                        let _ = tx.send(Cmd::Check);
-                    }
-                }
-                ID_BTN_SAVE => save_settings(hwnd),
-                TRAY_SHOW => show_window_from_tray(hwnd),
-                TRAY_QUIT => {
-                    remove_tray(hwnd);
-                    DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
-            0
-        }
-        WM_TIMER if wparam == WM_TIMER_POLL => {
-            if let Some(s) = SHARED.get() {
-                let (text, status) = {
-                    let mut g = s.lock().unwrap();
-                    if g.log_dirty {
-                        g.log_dirty = false;
-                        (Some(g.log_text.clone()), g.status)
-                    } else {
-                        (None, g.status)
-                    }
-                };
-                if let Some(t) = text {
-                    flush_log(&t);
-                }
-                update_status_ui(hwnd, status);
-            }
-            0
-        }
-        WM_TRAY => match lparam as u32 {
-            WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                show_window_from_tray(hwnd);
-                0
-            }
-            WM_RBUTTONUP => {
-                show_menu(hwnd);
-                0
-            }
-            _ => 0,
+fn status_colors(st: Status) -> (u32, u32) {
+    match st {
+        Status::Online => (C_ONLINE, 0xD9F0E3),
+        Status::Offline => (C_OFFLINE, 0xF7DBD7),
+        Status::Busy => (C_BUSY, 0xFBEBCB),
+        Status::OtherNet => (C_OTHER, 0xDCE7FB),
+    }
+}
+
+fn status_icon_idx(st: Status) -> usize {
+    match st {
+        Status::Online => 1,
+        Status::Offline => 2,
+        Status::Busy => 3,
+        Status::OtherNet => 4,
+    }
+}
+
+fn tray_status_text(ui: &Ui) -> &'static str {
+    match ui.status.get() {
+        Status::Online => match ui.medium.get() {
+            crate::netinfo::Medium::Wired => "已连接(有线)",
+            crate::netinfo::Medium::Wireless => "已连接(无线)",
+            crate::netinfo::Medium::Unknown => "已连接",
         },
-        WM_SIZE => {
-            // 最小化 → 缩回托盘
-            if wparam == SIZE_MINIMIZED as WPARAM {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLORSTATIC => {
-            if lparam as HWND == GetDlgItem(hwnd, ID_STATUS) {
-                let (r, g, b) = match current_status() {
-                    Status::Online => (46, 139, 87),
-                    Status::Busy => (224, 138, 0),
-                    Status::OtherNet => (47, 111, 222),
-                    Status::Offline => (192, 57, 43),
-                };
-                SetTextColor(wparam as _, rgb(r, g, b));
-                GetStockObject(WHITE_BRUSH) as LRESULT
-            } else if lparam as HWND == GetDlgItem(hwnd, ID_LOG) {
-                // 只读 EDIT 走 CTLCOLORSTATIC: 淡灰底 + 深灰字, 控制台质感
-                SetTextColor(wparam as _, rgb(30, 30, 30));
-                log_brush() as LRESULT
-            } else {
-                GetStockObject(WHITE_BRUSH) as LRESULT
-            }
-        }
-        // 关机/注销/重启: 先退出登录, 避免校园网 reject(直接断电会被标记异常, 下次开机拒连 WiFi)
-        // 时机: WM_QUERYENDSESSION 阶段网络必然还通(网络关闭在关机时序末尾), 立即放行 + 异步 logout,
-        // 比 WM_ENDSESSION 早最多 5 秒; 即使关机被取消, 周期检测也会自动重新登录, 无副作用
-        WM_QUERYENDSESSION => {
-            fire_shutdown_logout();
-            1
-        }
-        WM_ENDSESSION if wparam != 0 => {
-            fire_shutdown_logout(); // 兜底(正常流程 QUERY 已触发)
-            // 给异步注销线程留完成时间(局域网两跳通常 <100ms)。
-            // 阻塞此处无害——已在关机时序里; 不留宽限则消息循环退出即 process::exit, 可能掐死注销
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            PostQuitMessage(0);
-            0
-        }
-        // wparam==0: 关机被取消(如其他程序拒绝) → 复位, 使下次关机可再次触发注销
-        WM_ENDSESSION => {
-            SHUTDOWN_LOGOUT_DONE.store(false, Ordering::SeqCst);
-            0
-        }
-        WM_CLOSE => {
-            remove_tray(hwnd);
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            0
-        }
-        // Explorer 重启 / 任务栏重建: 系统会广播 TaskbarCreated, 补注册托盘图标
-        m if {
-            let t = TASKBAR_CREATED.load(Ordering::Relaxed);
-            t != 0 && m == t
-        } =>
-        {
-            add_tray(hwnd);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-fn current_status() -> Status {
-    SHARED
-        .get()
-        .and_then(|s| s.lock().ok())
-        .map(|g| g.status)
-        .unwrap_or(Status::Offline)
-}
-
-fn current_manual() -> bool {
-    SHARED
-        .get()
-        .and_then(|s| s.lock().ok())
-        .map(|g| g.manual_offline)
-        .unwrap_or(false)
-}
-
-fn current_medium() -> crate::netinfo::Medium {
-    SHARED
-        .get()
-        .and_then(|s| s.lock().ok())
-        .map(|g| g.medium)
-        .unwrap_or(crate::netinfo::Medium::Unknown)
-}
-
-fn update_status_ui(hwnd: HWND, status: Status) {
-    let text = match status {
-        Status::Online => match current_medium() {
-            crate::netinfo::Medium::Wired => "● 已连接(有线)",
-            crate::netinfo::Medium::Wireless => "● 已连接(无线)",
-            crate::netinfo::Medium::Unknown => "● 已连接",
-        },
-        Status::Busy => "● 连接中…",
-        Status::OtherNet => "● 其他网络在线",
+        Status::Busy => "连接中…",
+        Status::OtherNet => "其他网络在线",
         Status::Offline => {
-            if current_manual() {
-                "● 已手动断开"
+            if ui.manual.get() {
+                "已手动断开"
             } else {
-                "● 未连接"
+                "未连接"
+            }
+        }
+    }
+}
+
+/// 依据当前状态 + 配置账号刷新状态卡文字（信号仅在值变化时通知）
+fn sync_status_signals(ui: &Ui) {
+    let (user, domain) = SHARED
+        .get()
+        .and_then(|s| s.lock().ok().map(|g| (g.cfg.username.clone(), g.cfg.domain.clone())))
+        .unwrap_or_default();
+    let account = if user.is_empty() {
+        "未填写账号".to_string()
+    } else {
+        format!("{}{}", user, domain)
+    };
+    let st = ui.status.get();
+    let medium = ui.medium.get();
+    let manual = ui.manual.get();
+    let (title, sub) = match st {
+        Status::Online => {
+            let t = match medium {
+                crate::netinfo::Medium::Wired => "已连接 · 有线",
+                crate::netinfo::Medium::Wireless => "已连接 · 无线",
+                crate::netinfo::Medium::Unknown => "已连接",
+            };
+            (t.to_string(), format!("{} · 后台监控中", account))
+        }
+        Status::Busy => ("连接中…".to_string(), "正在向校园网门户认证…".to_string()),
+        Status::OtherNet => (
+            "其他网络在线".to_string(),
+            "当前为其他网络，跳过校园网登录".to_string(),
+        ),
+        Status::Offline => {
+            if manual {
+                (
+                    "已手动断开".to_string(),
+                    "自动重连已暂停，点「连接」恢复".to_string(),
+                )
+            } else if user.is_empty() {
+                (
+                    "未连接".to_string(),
+                    "尚未填写账号密码，点「保存设置」".to_string(),
+                )
+            } else {
+                (
+                    "未连接".to_string(),
+                    format!("{} · 等待自动登录", account),
+                )
             }
         }
     };
-    let st = unsafe { GetDlgItem(hwnd, ID_STATUS) };
-    if !st.is_null() {
-        set_text(st, text);
-    }
-    // 托盘图标 + 提示同步(绿=已连接 / 红=无网络 / 橙=连接中)
-    unsafe {
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_ICON | NIF_TIP;
-        nid.hIcon = tray_icon(status_icon_idx(status));
-        set_tip(&mut nid, &format!("校园网登录 · {}", text.trim_start_matches("● ")));
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    ui.status_text.set(title);
+    ui.status_sub.set(sub);
+}
+
+// ------------------------------------------------------------------ //
+//  自绘控件：状态圆点
+// ------------------------------------------------------------------ //
+struct StatusDot {
+    ui: Ui,
+}
+
+impl StatusDot {
+    fn new(ui: Ui) -> Self {
+        Self { ui }
     }
 }
 
-fn show_window_from_tray(hwnd: HWND) {
-    unsafe {
-        ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
+impl Widget for StatusDot {
+    fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        Size::new(22, 22)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let (main, soft) = status_colors(self.ui.status.get());
+        let cx = bounds.x as f32 + bounds.w as f32 / 2.0;
+        let cy = bounds.y as f32 + bounds.h as f32 / 2.0;
+        canvas.fill_circle(cx, cy, 9.5, &paint(soft));
+        canvas.fill_circle(cx, cy, 5.6, &paint(main));
     }
 }
 
-fn save_settings(hwnd: HWND) {
-    unsafe {
-        let user = get_text(GetDlgItem(hwnd, ID_USER));
-        let pwd = get_text(GetDlgItem(hwnd, ID_PWD));
-        let server = get_text(GetDlgItem(hwnd, ID_SERVER));
-        let interval: u64 = get_text(GetDlgItem(hwnd, ID_INTERVAL)).trim().parse().unwrap_or(20);
-        let sel = SendMessageW(GetDlgItem(hwnd, ID_DOMAIN), CB_GETCURSEL, 0, 0);
-        let domain = DOMAINS
-            .get(sel as usize)
-            .copied()
-            .unwrap_or("@yd")
-            .to_string();
-        let wifi_ssid = get_text(GetDlgItem(hwnd, ID_WIFI)).trim().to_string();
-        let guard = SendMessageW(GetDlgItem(hwnd, ID_CHK_GUARD), BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
-        let dns_fix = SendMessageW(GetDlgItem(hwnd, ID_CHK_DNS), BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
-        let cfg = Config {
-            server: if server.is_empty() { "172.16.245.50".into() } else { server },
-            ac_id: "1".into(),
-            username: user,
-            password: pwd,
-            domain,
-            check_interval: interval,
-            wifi_ssid,
-            guard,
-            dns_fix,
-        };
-        let _ = config::save(&cfg);
-        let mut was_manual = false;
-        if let Some(s) = SHARED.get() {
-            if let Ok(mut g) = s.lock() {
-                g.cfg = cfg;
-                was_manual = g.manual_offline;
-                // 保存设置 = 用户要它正常工作, 解除手动暂停
-                g.manual_offline = false;
-            }
+// ------------------------------------------------------------------ //
+//  自绘控件：底部状态栏（模式 · 账号 · 线路 | 内存 · windui 版本）
+// ------------------------------------------------------------------ //
+struct StatusBar {
+    ui: Ui,
+}
+
+impl StatusBar {
+    fn new(ui: Ui) -> Self {
+        Self { ui }
+    }
+}
+
+fn elide(canvas: &mut dyn Canvas, text: &str, ts: &TextStyle, max_w: f32) -> String {
+    if max_w <= 4.0 {
+        return String::new();
+    }
+    if canvas.text_advance(text, ts) <= max_w {
+        return text.to_string();
+    }
+    let ell = "…";
+    let ell_w = canvas.text_advance(ell, ts);
+    let mut out = String::new();
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        let mut tmp = [0u8; 4];
+        let s = ch.encode_utf8(&mut tmp);
+        let cw = canvas.text_advance(s, ts);
+        if w + cw + ell_w > max_w {
+            break;
         }
-        if was_manual {
-            push_log("已恢复自动重连");
-        }
-        // 开机自启复选框
-        let chk = SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTO), BM_GETCHECK, 0, 0);
-        crate::autostart::set(chk as u32 == BST_CHECKED);
-        push_log("✓ 设置已保存");
-        push_log(&format!("开机自启: {}", if crate::autostart::enabled() { "已启用" } else { "未启用" }));
-        // 进程守护即时生效(勾选=幂等孵化, 取消=立即击杀看门狗)
-        if guard {
-            crate::guard::spawn(false);
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+impl Widget for StatusBar {
+    fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        Size::new(avail.w.max(300), 34)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        canvas.fill_round_rect(
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.w as f32,
+            bounds.h as f32,
+            11.0,
+            &paint(C_WHITE),
+        );
+        canvas.stroke_round_rect(
+            bounds.x as f32 + 0.5,
+            bounds.y as f32 + 0.5,
+            bounds.w as f32 - 1.0,
+            bounds.h as f32 - 1.0,
+            11.0,
+            1.0,
+            &paint(C_CARD_BORDER),
+        );
+
+        let (main, _) = status_colors(self.ui.status.get());
+        let cy = bounds.y as f32 + bounds.h as f32 / 2.0;
+        canvas.fill_circle(bounds.x as f32 + 16.0, cy, 3.6, &paint(main));
+
+        let ts = TextStyle::new(11.5).with_weight(500);
+        let ts_b = TextStyle::new(11.5).with_weight(600);
+
+        let mem_mb = private_mb();
+        let right_text = format!("内存 {:.1} MB  ·  windui {}", mem_mb, windui::VERSION);
+        let right_w = canvas.text_advance(&right_text, &ts) as i32;
+        let right_x = bounds.right() - 14 - right_w;
+        canvas.draw_text(
+            &right_text,
+            Rect::new(right_x, bounds.y, right_w + 4, bounds.h),
+            color(C_MUTED),
+            Align::Start,
+            &ts,
+        );
+
+        let mode = if self.ui.manual.get() {
+            "已暂停自动重连"
         } else {
-            crate::guard::stop();
-        }
-        // 校园邮箱DNS修复(需提权; 幂等: IP 无变化时零提权跳过)
-        if dns_fix {
-            push_log("DNS修复: 查询学校公网 IP 中…");
-            match crate::dnsfix::apply() {
-                Ok(ip) => push_log(&format!("✓ DNS修复生效: mail.swpu.edu.cn → {} (解析已验证)", ip)),
-                Err(e) => push_log(&format!("⚠ DNS修复失败: {} (hosts 未改动)", e)),
-            }
-        } else if crate::dnsfix::has_block() {
-            match crate::dnsfix::remove() {
-                Ok(()) => push_log("✓ DNS修复已移除, mail.swpu.edu.cn 恢复系统默认解析"),
-                Err(e) => push_log(&format!("⚠ DNS修复移除失败: {}", e)),
-            }
-        }
-    }
-}
-
-/// 按名创建逻辑字体(启动时一次, 进程退出时由系统回收)
-unsafe fn make_font(face: &str, height: i32, bold: bool) -> WPARAM {
-    let mut lf: LOGFONTW = std::mem::zeroed();
-    lf.lfHeight = height;
-    lf.lfWeight = if bold { 700 } else { 400 }; // FW_BOLD / FW_NORMAL
-    lf.lfCharSet = 1; // DEFAULT_CHARSET
-    lf.lfQuality = 5; // CLEARTYPE_QUALITY
-    let f: Vec<u16> = face.encode_utf16().collect();
-    lf.lfFaceName[..f.len()].copy_from_slice(&f);
-    CreateFontIndirectW(&lf) as WPARAM
-}
-
-/// 日志底色画刷(创建一次, 每帧返回句柄零成本)
-static LOG_BRUSH: OnceLock<isize> = OnceLock::new();
-fn log_brush() -> HBRUSH {
-    *LOG_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(rgb(246, 246, 248)) } as isize) as HBRUSH
-}
-
-fn create_controls(hwnd: HWND) {
-    unsafe {
-        let font = make_font("Segoe UI", -12, false); // 全局面 9pt
-        let font_bold = make_font("Segoe UI", -12, true); // 状态/分组标题加粗
-        let font_mono = make_font("Consolas", -13, false); // 日志等宽
-        let mk = |class: &str, text: &str, id: i32, style: u32, x: i32, y: i32, ww: i32, hh: i32| {
-            let h = CreateWindowExW(
-                0,
-                w(class).as_ptr(),
-                w(text).as_ptr(),
-                style,
-                x, y, ww, hh,
-                hwnd,
-                id as *mut _,
-                GetModuleHandleW(std::ptr::null()),
-                std::ptr::null(),
-            );
-            SendMessageW(h, WM_SETFONT, font, 1);
-            h
+            "后台监控运行中"
         };
-        let label = WS_CHILD | WS_VISIBLE;
-        let edit = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
-        let btn = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
-        let group = btn | BS_GROUPBOX as u32;
-
-        // 顶部: 状态 + 操作按钮
-        let st = mk("STATIC", "● 检测中…", ID_STATUS, label, 12, 10, 170, 24);
-        SendMessageW(st, WM_SETFONT, font_bold, 1);
-        mk("BUTTON", "连接", ID_BTN_CONN, btn | BS_PUSHBUTTON as u32, 246, 6, 60, 28);
-        mk("BUTTON", "断开", ID_BTN_DISC, btn | BS_PUSHBUTTON as u32, 311, 6, 60, 28);
-        mk("BUTTON", "立即检测", ID_BTN_CHECK, btn | BS_PUSHBUTTON as u32, 376, 6, 70, 28);
-
-        // 分组 1: 账号与线路 —— 标题带占 y38~56, 内容自 y=60 起; 标签/输入统一 x=16/78 网格
-        let g1 = mk("BUTTON", "账号与线路", 0, group, 8, 38, 438, 116);
-        SendMessageW(g1, WM_SETFONT, font_bold, 1);
-        mk("STATIC", "账号", 0, label, 16, 62, 56, 22);
-        mk("EDIT", "", ID_USER, edit, 78, 60, 236, 24);
-        mk("STATIC", "密码", 0, label, 16, 92, 56, 22);
-        mk("EDIT", "", ID_PWD, edit | ES_PASSWORD as u32, 78, 90, 236, 24);
-        mk("STATIC", "线路", 0, label, 16, 124, 56, 22);
-        let combo = mk(
-            "COMBOBOX",
-            "",
-            ID_DOMAIN,
-            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-            78, 122, 110, 130,
+        let user = self.ui.f_user.get();
+        let account = if user.trim().is_empty() {
+            "未填写账号".to_string()
+        } else {
+            format!("{}{}", user.trim(), DOMAINS[self.ui.f_domain.get().min(4)])
+        };
+        let line = DOMAIN_SHORT[self.ui.f_domain.get().min(4)];
+        let left_text = format!("{}  ·  {}  ·  {}", mode, account, line);
+        let left_x = bounds.x + 27;
+        let max_w = (right_x - 14 - left_x).max(10) as f32;
+        let shown = elide(canvas, &left_text, &ts_b, max_w);
+        canvas.draw_text(
+            &shown,
+            Rect::new(left_x, bounds.y, max_w as i32, bounds.h),
+            color(C_SUBTEXT),
+            Align::Start,
+            &ts_b,
         );
-        for d in DOMAIN_NAMES {
-            SendMessageW(combo, CB_ADDSTRING, 0, w(d).as_ptr() as LPARAM);
-        }
-        SendMessageW(combo, CB_SETCURSEL, 0, 0);
-        mk("STATIC", "服务器", 0, label, 196, 124, 46, 22);
-        mk("EDIT", "172.16.245.50", ID_SERVER, edit, 246, 122, 196, 24);
-
-        // 分组 2: 监控与自启 —— 标题带占 y160~178, 内容自 y=182 起(修复与「间隔(秒)」重叠)
-        let g2 = mk("BUTTON", "监控与自启", 0, group, 8, 160, 438, 122);
-        SendMessageW(g2, WM_SETFONT, font_bold, 1);
-        mk("STATIC", "间隔(秒)", 0, label, 16, 184, 56, 22);
-        mk("EDIT", "20", ID_INTERVAL, edit, 78, 182, 52, 24);
-        mk("BUTTON", "开机自启(登录时)", ID_CHK_AUTO, btn | BS_AUTOCHECKBOX as u32, 146, 184, 164, 22);
-        mk("BUTTON", "保存设置", ID_BTN_SAVE, btn | BS_PUSHBUTTON as u32, 368, 182, 74, 26);
-        mk("STATIC", "WiFi名", 0, label, 16, 214, 56, 22);
-        mk("EDIT", "SWPU-EDU", ID_WIFI, edit, 78, 212, 236, 24);
-        mk("STATIC", "(留空=不自动连WiFi)", 0, label, 322, 216, 118, 20);
-        mk("BUTTON", "进程守护(异常退出后自动重启)", ID_CHK_GUARD, btn | BS_AUTOCHECKBOX as u32, 16, 244, 230, 22);
-        mk("BUTTON", "校园邮箱DNS修复", ID_CHK_DNS, btn | BS_AUTOCHECKBOX as u32, 252, 244, 180, 22);
-
-        // 分组 3: 运行日志(等宽字体, 配淡灰底)
-        let g3 = mk("BUTTON", "运行日志", 0, group, 8, 288, 438, 272);
-        SendMessageW(g3, WM_SETFONT, font_bold, 1);
-        let log = mk(
-            "EDIT",
-            "",
-            ID_LOG,
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32,
-            20, 310, 414, 238,
-        );
-        SendMessageW(log, WM_SETFONT, font_mono, 1);
     }
+}
+
+// ------------------------------------------------------------------ //
+//  自绘控件：运行日志视图（等宽字体 / 按需裁剪 / 滚轮 + 滚动条）
+// ------------------------------------------------------------------ //
+const LOG_LINE_H: i32 = 18;
+const LOG_FONT_SIZE: f32 = 11.0;
+
+struct LogRow {
+    text: String,
+    color: u32,
+}
+
+struct LogCache {
+    rev: u64,
+    lines: Vec<String>,
+    rows: Vec<LogRow>,
+    rows_rev: u64,
+    rows_w: i32,
+}
+
+struct LogView {
+    cache: RefCell<LogCache>,
+    scroll: Cell<i32>,
+    follow: Cell<bool>,
+    view_h: Cell<i32>,
+    view_rect: Cell<Rect>,
+    drag: Cell<bool>,
+    drag_off: Cell<i32>,
+    sb_thumb: Cell<Rect>,
+}
+
+impl LogView {
+    fn new() -> Self {
+        Self {
+            cache: RefCell::new(LogCache {
+                rev: 0,
+                lines: Vec::new(),
+                rows: Vec::new(),
+                rows_rev: u64::MAX,
+                rows_w: 0,
+            }),
+            scroll: Cell::new(0),
+            follow: Cell::new(true),
+            view_h: Cell::new(0),
+            view_rect: Cell::new(Rect::new(0, 0, 0, 0)),
+            drag: Cell::new(false),
+            drag_off: Cell::new(0),
+            sb_thumb: Cell::new(Rect::new(0, 0, 0, 0)),
+        }
+    }
+
+    /// 日志版本变化时重新切行（只在锁内复制一份文本，切行在锁外做）
+    fn refresh_cache(&self) -> bool {
+        let (rev, text) = match SHARED.get() {
+            Some(s) => match s.lock() {
+                Ok(g) => {
+                    if g.log_rev == self.cache.borrow().rev {
+                        return false;
+                    }
+                    (g.log_rev, g.log_text.clone())
+                }
+                Err(_) => return false,
+            },
+            None => return false,
+        };
+        let lines: Vec<String> = text.lines().map(display_line).collect();
+        let mut c = self.cache.borrow_mut();
+        c.lines = lines;
+        c.rev = rev;
+        true
+    }
+
+    fn max_scroll(&self) -> i32 {
+        let n = self.cache.borrow().rows.len() as i32;
+        let vh = self.view_h.get();
+        (n * LOG_LINE_H - vh).max(0)
+    }
+}
+
+/// 把逻辑行按可用宽度软换行成显示行（只对超宽行逐字符测量，普通行整行测一次）
+fn wrap_log_rows(canvas: &mut dyn Canvas, lines: &[String], ts: &TextStyle, max_w: f32) -> Vec<LogRow> {
+    let mut rows = Vec::with_capacity(lines.len());
+    for line in lines {
+        let c = log_line_color(line);
+        if line.is_empty() || canvas.text_advance(line, ts) <= max_w {
+            rows.push(LogRow {
+                text: line.clone(),
+                color: c,
+            });
+            continue;
+        }
+        let mut cur = String::new();
+        let mut w = 0.0f32;
+        for ch in line.chars() {
+            let mut tmp = [0u8; 4];
+            let s = ch.encode_utf8(&mut tmp);
+            let cw = canvas.text_advance(s, ts);
+            if w + cw > max_w && !cur.is_empty() {
+                rows.push(LogRow {
+                    text: std::mem::take(&mut cur),
+                    color: c,
+                });
+                w = 0.0;
+            }
+            cur.push(ch);
+            w += cw;
+        }
+        if !cur.is_empty() {
+            rows.push(LogRow { text: cur, color: c });
+        }
+    }
+    rows
+}
+
+/// 日志里的 emoji 在本机 DirectWrite 等宽字体下可能缺字，显示时替换成稳妥的文字记号
+fn display_line(line: &str) -> String {
+    line.replace("📶 ", "WiFi ")
+        .replace("🔌 ", "关机 ")
+        .replace("🛡 ", "守护 ")
+        .replace("⏸ ", "暂停 ")
+        .replace("🔄 ", "刷新 ")
+}
+
+fn log_line_color(line: &str) -> u32 {
+    if line.contains('✓') {
+        C_ONLINE
+    } else if line.contains('✗') || line.contains("失败") || line.contains("异常") {
+        0xB42318
+    } else if line.contains('⚠') {
+        0xB45309
+    } else if line.contains('ℹ') || line.contains("线路已切换") || line.contains("当前:") {
+        C_ACCENT
+    } else {
+        0x334155
+    }
+}
+
+impl Widget for LogView {
+    fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        Size::new(avail.w.max(200), 200)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        canvas.fill_round_rect(
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.w as f32,
+            bounds.h as f32,
+            9.0,
+            &paint(C_LOG_BG),
+        );
+        canvas.stroke_round_rect(
+            bounds.x as f32 + 0.5,
+            bounds.y as f32 + 0.5,
+            bounds.w as f32 - 1.0,
+            bounds.h as f32 - 1.0,
+            9.0,
+            1.0,
+            &paint(C_LINE),
+        );
+
+        let pad_x = 12;
+        let pad_y = 8;
+        let vx = bounds.x + pad_x;
+        let vy = bounds.y + pad_y;
+        let vw = bounds.w - pad_x * 2;
+        let vh = bounds.h - pad_y * 2;
+        if vw <= 20 || vh <= LOG_LINE_H {
+            return;
+        }
+        self.view_h.set(vh);
+        self.view_rect.set(Rect::new(vx, vy, vw, vh));
+        self.refresh_cache();
+
+        let ts = TextStyle {
+            family: Some("Consolas"),
+            size: LOG_FONT_SIZE,
+            weight: 400,
+            italic: false,
+            line_height: None,
+        };
+
+        let text_w = (vw - 10).max(20);
+
+        // 显示行缓存：日志版本或可用宽度变化时重建软换行结果
+        {
+            let mut c = self.cache.borrow_mut();
+            if c.rows_rev != c.rev || c.rows_w != text_w {
+                let lines = std::mem::take(&mut c.lines);
+                let rows = wrap_log_rows(canvas, &lines, &ts, text_w as f32);
+                c.lines = lines;
+                c.rows = rows;
+                c.rows_rev = c.rev;
+                c.rows_w = text_w;
+            }
+        }
+
+        let max_scroll = self.max_scroll();
+        if self.follow.get() {
+            self.scroll.set(max_scroll);
+        } else {
+            let cur = self.scroll.get().clamp(0, max_scroll);
+            self.scroll.set(cur);
+        }
+        let scroll = self.scroll.get();
+
+        let cache = self.cache.borrow();
+        if cache.rows.is_empty() {
+            canvas.draw_text(
+                "暂无日志",
+                Rect::new(vx, vy, vw, vh),
+                color(C_MUTED),
+                Align::Center,
+                &ts,
+            );
+            return;
+        }
+
+        // 只绘制可见行
+        canvas.save();
+        canvas.clip_rect(Rect::new(vx, vy, vw, vh));
+        let first = (scroll / LOG_LINE_H).max(0) as usize;
+        let y_off = scroll % LOG_LINE_H;
+        let mut y = vy + y_off;
+        for row in cache.rows.iter().skip(first) {
+            if y >= vy + vh {
+                break;
+            }
+            canvas.draw_text(
+                &row.text,
+                Rect::new(vx, y, text_w, LOG_LINE_H),
+                color(row.color),
+                Align::Start,
+                &ts,
+            );
+            y += LOG_LINE_H;
+        }
+        canvas.restore();
+
+        // 滚动条（内容超出时显示）
+        if max_scroll > 0 {
+            let total_h = cache.rows.len() as f32 * LOG_LINE_H as f32;
+            let track_x = bounds.right() - 9;
+            let track_y = vy;
+            let track_h = vh;
+            let thumb_h = ((track_h as f32 * vh as f32) / total_h).round().max(24.0) as i32;
+            let thumb_h = thumb_h.min(track_h);
+            let travel = (track_h - thumb_h).max(1);
+            let thumb_y = track_y + ((scroll as f32 / max_scroll as f32) * travel as f32).round() as i32;
+            canvas.fill_round_rect(
+                track_x as f32,
+                track_y as f32,
+                4.0,
+                track_h as f32,
+                2.0,
+                &paint(0xDCE6F2),
+            );
+            let thumb_color = if self.drag.get() { C_ACCENT } else { 0xA9BAD1 };
+            canvas.fill_round_rect(
+                track_x as f32,
+                thumb_y as f32,
+                4.0,
+                thumb_h as f32,
+                2.0,
+                &paint(thumb_color),
+            );
+            self.sb_thumb.set(Rect::new(track_x, thumb_y, 4, thumb_h));
+        } else {
+            self.sb_thumb.set(Rect::new(0, 0, 0, 0));
+        }
+    }
+
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        let Event::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Wheel(delta) => {
+                let max_scroll = self.max_scroll();
+                if max_scroll <= 0 || delta == 0 {
+                    return false;
+                }
+                let cur = self.scroll.get();
+                let step = (delta as f32 / 120.0 * 3.0 * LOG_LINE_H as f32).round() as i32;
+                let step = if delta > 0 { step.max(LOG_LINE_H) } else { step.min(-LOG_LINE_H) };
+                let next = (cur - step).clamp(0, max_scroll);
+                if next != cur {
+                    self.scroll.set(next);
+                    self.follow.set(next >= max_scroll - 1);
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Left => {
+                let thumb = self.sb_thumb.get();
+                if thumb.w > 0 && thumb.contains(p.pos) {
+                    self.drag.set(true);
+                    self.drag_off.set(p.pos.y - thumb.y);
+                    ctx.capture();
+                    ctx.mark_dirty();
+                    return true;
+                }
+                false
+            }
+            PointerKind::Move if self.drag.get() => {
+                let max_scroll = self.max_scroll();
+                if max_scroll <= 0 {
+                    return false;
+                }
+                let vr = self.view_rect.get();
+                let thumb = self.sb_thumb.get();
+                let travel = (vr.h - thumb.h).max(1);
+                let rel = (p.pos.y - self.drag_off.get() - vr.y).clamp(0, travel);
+                let next = ((rel as f32 / travel as f32) * max_scroll as f32).round() as i32;
+                self.scroll.set(next.clamp(0, max_scroll));
+                self.follow.set(next >= max_scroll - 1);
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Up if p.button == MouseButton::Left && self.drag.get() => {
+                self.drag.set(false);
+                ctx.release_capture();
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Leave if self.drag.get() => {
+                self.drag.set(false);
+                ctx.release_capture();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ //
+//  界面搭建
+// ------------------------------------------------------------------ //
+fn app_theme() -> Theme {
+    let mut t = Theme::default();
+    t.palette.bg = color(C_BG);
+    t.palette.surface = color(C_WHITE);
+    t.palette.surface_alt = color(C_TAB_BG);
+    t.palette.border = color(C_CARD_BORDER);
+    t.palette.divider = color(C_LINE);
+    t.palette.text = color(C_TEXT);
+    t.palette.text_muted = color(C_SUBTEXT);
+    t.palette.text_subtle = color(C_MUTED);
+    t
+}
+
+fn field_label(text: &str, w: i32) -> Element {
+    Element::label(text.to_string())
+        .font_size(12.5)
+        .font_weight(500)
+        .fg(color(C_SUBTEXT))
+        .width(w)
+}
+
+fn card(title: &str, right: Option<Element>, body: Vec<Element>) -> Element {
+    let mut head = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(8)
+        .child(Element::leaf().size(4, 14).corner(2.0).bg(color(C_ACCENT)))
+        .child(
+            Element::label(title.to_string())
+                .font_size(13.5)
+                .font_weight(700)
+                .fg(color(C_TEXT)),
+        )
+        .child(Element::flex_spacer());
+    if let Some(r) = right {
+        head = head.child(r);
+    }
+    let mut col = Element::col()
+        .width_match()
+        .bg(color(C_WHITE))
+        .corner(14.0)
+        .border(color(C_CARD_BORDER), 1)
+        .padding_edges(Insets::new(14, 12, 14, 13))
+        .spacing(10)
+        .child(head);
+    for b in body {
+        col = col.child(b);
+    }
+    col
+}
+
+fn on_connect(ui: &Ui, ctx: &mut EventCtx) {
+    // 线路以界面当前所选为准: 只改下拉框不点[保存设置]时也立即生效
+    let sel = ui.f_domain.get().min(DOMAINS.len() - 1);
+    let d = DOMAINS[sel];
+    let changed = SHARED
+        .get()
+        .and_then(|s| s.lock().ok())
+        .map(|mut g| {
+            if g.cfg.domain != d {
+                g.cfg.domain = d.to_string();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if changed {
+        // 落盘用 shared 里的完整 cfg, 不读界面其他输入框(避免存进未完成的编辑)
+        let snapshot = SHARED
+            .get()
+            .and_then(|s| s.lock().ok().map(|g| g.cfg.clone()));
+        if let Some(cfg) = snapshot {
+            let _ = config::save(&cfg);
+        }
+        push_log(&format!("线路已切换: {}", d));
+    }
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.send(Cmd::Login);
+    }
+    sync_status_signals(ui);
+    ctx.mark_dirty_all();
+}
+
+fn on_disconnect(ctx: &mut EventCtx) {
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.send(Cmd::Logout);
+    }
+    ctx.mark_dirty_all();
+}
+
+fn on_check(ctx: &mut EventCtx) {
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.send(Cmd::Check);
+    }
+    ctx.mark_dirty_all();
+}
+
+fn on_save(ui: &Ui, ctx: &mut EventCtx) {
+    let user = ui.f_user.get();
+    let pwd = ui.f_pwd.get();
+    let server = ui.f_server.get();
+    let interval: u64 = ui.f_interval.get().trim().parse().unwrap_or(20);
+    let domain = DOMAINS[ui.f_domain.get().min(DOMAINS.len() - 1)].to_string();
+    let wifi_ssid = ui.f_wifi.get().trim().to_string();
+    let guard = ui.f_guard.get();
+    let dns_fix = ui.f_dns.get();
+    let cfg = Config {
+        server: if server.is_empty() {
+            "172.16.245.50".into()
+        } else {
+            server
+        },
+        ac_id: "1".into(),
+        username: user,
+        password: pwd,
+        domain,
+        check_interval: interval,
+        wifi_ssid,
+        guard,
+        dns_fix,
+    };
+    let _ = config::save(&cfg);
+    let mut was_manual = false;
+    if let Some(s) = SHARED.get() {
+        if let Ok(mut g) = s.lock() {
+            g.cfg = cfg.clone();
+            was_manual = g.manual_offline;
+            // 保存设置 = 用户要它正常工作, 解除手动暂停
+            g.manual_offline = false;
+        }
+    }
+    if was_manual {
+        push_log("已恢复自动重连");
+    }
+    // 开机自启复选框
+    crate::autostart::set(ui.f_auto.get());
+    push_log("✓ 设置已保存");
+    push_log(&format!(
+        "开机自启: {}",
+        if crate::autostart::enabled() { "已启用" } else { "未启用" }
+    ));
+    // 进程守护即时生效(勾选=幂等孵化, 取消=立即击杀看门狗)
+    if guard {
+        crate::guard::spawn(false);
+    } else {
+        crate::guard::stop();
+    }
+    // 校园邮箱 DNS 修复（需提权 / 查公网 IP / 写 hosts，放到后台线程避免卡住界面）
+    if dns_fix {
+        push_log("DNS修复: 查询学校公网 IP 中…");
+        std::thread::spawn(|| match crate::dnsfix::apply() {
+            Ok(ip) => push_log(&format!("✓ DNS修复生效: mail.swpu.edu.cn → {} (解析已验证)", ip)),
+            Err(e) => push_log(&format!("⚠ DNS修复失败: {} (hosts 未改动)", e)),
+        });
+    } else if crate::dnsfix::has_block() {
+        std::thread::spawn(|| match crate::dnsfix::remove() {
+            Ok(()) => push_log("✓ DNS修复已移除, mail.swpu.edu.cn 恢复系统默认解析"),
+            Err(e) => push_log(&format!("⚠ DNS修复移除失败: {}", e)),
+        });
+    }
+    sync_status_signals(ui);
+    ctx.toast_ok("设置已保存");
+    ctx.mark_dirty_all();
+}
+
+fn build_title_bar(ui: &Ui) -> Element {
+    let ui_about = ui.clone();
+    let about_btn = Element::button("关于")
+        .small()
+        .neutral()
+        .outline_soft()
+        .corner(8.0)
+        .tooltip("版本与内存优化说明")
+        .on_click(move |ctx| {
+            ui_about.about_open.set(true);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        });
+
+    Element::row()
+        .width_match()
+        .height(48)
+        .padding_edges(Insets::new(14, 0, 8, 0))
+        .cross(Align::Stretch)
+        .window_drag()
+        .child(
+            Element::row()
+                .cross(Align::Center)
+                .spacing(9)
+                .child(
+                    Element::image_bytes(include_bytes!("../app-icon-64.png"))
+                        .width(24)
+                        .height(24),
+                )
+                .child(
+                    Element::label("校园网自动登录")
+                        .font_size(15.0)
+                        .font_weight(700)
+                        .fg(color(C_TEXT)),
+                )
+                .child(
+                    Element::label("SWPU · Srun")
+                        .font_size(10.0)
+                        .font_weight(700)
+                        .fg(color(C_ACCENT))
+                        .padding_xy(7, 2)
+                        .bg(color(C_ACCENT_SOFT))
+                        .corner(6.0),
+                ),
+        )
+        .child(
+            Element::row()
+                .padding_edges(Insets::new(10, 0, 0, 0))
+                .cross(Align::Center)
+                .spacing(4)
+                .child(about_btn),
+        )
+        .child(Element::flex_spacer())
+        .child(
+            Element::row()
+                .padding_edges(Insets::new(0, 0, 4, 0))
+                .cross(Align::Center)
+                .child(Element::window_button(WindowButtonKind::Minimize))
+                .child(Element::window_button(WindowButtonKind::Close)),
+        )
+}
+
+fn build_hero(ui: &Ui) -> Element {
+    let ui_conn = ui.clone();
+    let btn_conn = Element::button("连接")
+        .corner(9.0)
+        .tooltip("立即登录校园网（线路以当前下拉框所选为准）")
+        .on_click(move |ctx| on_connect(&ui_conn, ctx));
+    let btn_disc = Element::button("断开")
+        .neutral()
+        .outline_soft()
+        .corner(9.0)
+        .tooltip("注销并暂停自动重连")
+        .on_click(on_disconnect);
+    let btn_check = Element::button("立即检测")
+        .neutral()
+        .outline_soft()
+        .corner(9.0)
+        .tooltip("立刻探测一次校园网状态")
+        .on_click(on_check);
+
+    Element::row()
+        .width_match()
+        .bg(color(C_WHITE))
+        .corner(14.0)
+        .border(color(C_CARD_BORDER), 1)
+        .padding_edges(Insets::new(16, 14, 14, 14))
+        .cross(Align::Center)
+        .spacing(10)
+        .child(
+            Element::leaf()
+                .widget(StatusDot::new(ui.clone()))
+                .size(22, 22),
+        )
+        .child(
+            Element::col()
+                .weight(1.0)
+                .spacing(2)
+                .child(
+                    Element::label(TextContent::from(ui.status_text.clone()))
+                        .font_size(19.0)
+                        .font_weight(700)
+                        .fg(color(C_TEXT)),
+                )
+                .child(
+                    Element::label(TextContent::from(ui.status_sub.clone()))
+                        .font_size(11.5)
+                        .fg(color(C_SUBTEXT)),
+                ),
+        )
+        .child(
+            Element::row()
+                .cross(Align::Center)
+                .spacing(6)
+                .child(btn_conn)
+                .child(btn_disc)
+                .child(btn_check),
+        )
+}
+
+fn build_account_card(ui: &Ui) -> Element {
+    let row1 = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(10)
+        .child(field_label("账号", 36))
+        .child(
+            Element::text_input(ui.f_user.clone(), "学号 / 工号")
+                .weight(1.0)
+                .tooltip("校园网登录账号（学号/工号）"),
+        )
+        .child(field_label("密码", 36))
+        .child(
+            Element::text_input(ui.f_pwd.clone(), "密码")
+                .password()
+                .reveal_toggle()
+                .weight(1.0)
+                .tooltip("校园网登录密码（点击右侧眼睛可显示明文）"),
+        );
+
+    let row2 = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(10)
+        .child(field_label("线路", 36))
+        .child(
+            Element::dropdown(DOMAIN_NAMES.to_vec(), ui.f_domain.clone())
+                .width(148)
+                .tooltip("运营商线路：移动无线 / 移动有线 / 电信 / 学生 / 教师"),
+        )
+        .child(field_label("服务器", 44))
+        .child(
+            Element::text_input(ui.f_server.clone(), "172.16.245.50")
+                .weight(1.0)
+                .tooltip("认证服务器地址（默认 172.16.245.50）"),
+        );
+
+    card("账号与线路", None, vec![row1, row2])
+}
+
+fn build_monitor_card(ui: &Ui) -> Element {
+    let ui_save = ui.clone();
+    let save_btn = Element::button("保存设置")
+        .small()
+        .corner(8.0)
+        .tooltip("保存配置并立即生效（守护 / DNS 修复即时应用）")
+        .on_click(move |ctx| on_save(&ui_save, ctx));
+
+    let row1 = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(10)
+        .child(field_label("间隔(秒)", 62))
+        .child(
+            Element::text_input(ui.f_interval.clone(), "20")
+                .width(60)
+                .tooltip("后台检测间隔（秒，最小按 5 秒生效）"),
+        )
+        .child(field_label("WiFi 名称", 66))
+        .child(
+            Element::text_input(ui.f_wifi.clone(), "留空 = 不自动连 WiFi")
+                .weight(1.0)
+                .tooltip("断网时自动连接的 WiFi SSID；留空表示不自动连接 WiFi"),
+        );
+
+    let row2 = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(14)
+        .child(
+            Element::checkbox("开机自启（登录时）", ui.f_auto.clone())
+                .font_size(12.5)
+                .tooltip("登录 Windows 时自动启动并在托盘中静默运行"),
+        )
+        .child(
+            Element::checkbox("进程守护（异常重启）", ui.f_guard.clone())
+                .font_size(12.5)
+                .tooltip("异常退出（非手动关闭/非关机）后由看门狗自动重启"),
+        )
+        .child(
+            Element::checkbox("校园邮箱 DNS 修复", ui.f_dns.clone())
+                .font_size(12.5)
+                .tooltip("把 mail.swpu.edu.cn 公网 IP 固定进 hosts（需要一次管理员授权）"),
+        );
+
+    card("监控与自启", Some(save_btn), vec![row1, row2])
+}
+
+fn build_log_card() -> Element {
+    card(
+        "运行日志",
+        Some(
+            Element::label("滚轮可回看历史")
+                .font_size(10.5)
+                .fg(color(C_MUTED)),
+        ),
+        vec![Element::leaf()
+            .widget(LogView::new())
+            .width_match()
+            .weight(1.0)],
+    )
+    .weight(1.0)
+}
+
+fn build_about_dialog(ui: &Ui) -> Element {
+    let ui_close = ui.clone();
+    let ui_close2 = ui.clone();
+    let close_btn = Element::button("知道了")
+        .corner(9.0)
+        .on_click(move |ctx| {
+            ui_close.about_open.set(false);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        });
+    let x_btn = Element::icon_button("✕")
+        .tooltip("关闭")
+        .on_click(move |ctx| {
+            ui_close2.about_open.set(false);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        });
+
+    let panel = Element::col()
+        .width(468)
+        .bg(color(C_WHITE))
+        .corner(16.0)
+        .border(color(C_CARD_BORDER), 1)
+        .padding(22)
+        .spacing(12)
+        .child(
+            Element::row()
+                .width_match()
+                .cross(Align::Center)
+                .spacing(12)
+                .child(
+                    Element::image_bytes(include_bytes!("../app-icon-64.png"))
+                        .width(42)
+                        .height(42),
+                )
+                .child(
+                    Element::col()
+                        .weight(1.0)
+                        .spacing(2)
+                        .child(
+                            Element::label("校园网自动登录 · windui 版")
+                                .font_size(16.0)
+                                .font_weight(700)
+                                .fg(color(C_TEXT)),
+                        )
+                        .child(
+                            Element::label(format!("Rust + windui {} · SWPU Srun 门户", windui::VERSION))
+                                .font_size(11.5)
+                                .fg(color(C_SUBTEXT)),
+                        ),
+                )
+                .child(x_btn),
+        )
+        .child(Element::divider())
+        .child(
+            Element::label(
+                "保留全部原有能力：自动登录与断线重连、WiFi 自动连接、关机/注销前退出登录、进程守护、开机自启、校园邮箱 DNS 修复、系统托盘最小化。",
+            )
+            .font_size(12.5)
+            .fg(color(C_SUBTEXT)),
+        )
+        .child(
+            Element::label(
+                "界面由 windui 软件光栅自绘：单缓冲 + UI 缩放封顶 125% + 固定窗口尺寸 + 不主动聚焦输入框，空闲时私有内存保持在 10 MB 以内。",
+            )
+            .font_size(12.5)
+            .fg(color(C_SUBTEXT)),
+        )
+        .child(
+            Element::label(
+                "底部状态栏右侧实时显示进程私有内存（GetProcessMemoryInfo → PagefileUsage），每秒采样一次。",
+            )
+            .font_size(12.5)
+            .fg(color(C_SUBTEXT)),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .cross(Align::Center)
+                .child(
+                    Element::label("最小化自动缩回托盘 · 关闭按钮退出程序")
+                        .font_size(11.0)
+                        .fg(color(C_MUTED)),
+                )
+                .child(Element::flex_spacer())
+                .child(close_btn),
+        );
+
+    Element::dialog(ui.about_open.clone(), panel)
+}
+
+fn build_main(ui: &Ui) -> Element {
+    let body = Element::col()
+        .width_match()
+        .weight(1.0)
+        .padding_edges(Insets::new(14, 2, 14, 0))
+        .spacing(12)
+        .child(build_hero(ui))
+        .child(build_account_card(ui))
+        .child(build_monitor_card(ui))
+        .child(build_log_card());
+
+    let status = Element::row()
+        .width_match()
+        .padding_edges(Insets::new(14, 10, 14, 12))
+        .child(
+            Element::leaf()
+                .widget(StatusBar::new(ui.clone()))
+                .height(34)
+                .weight(1.0),
+        );
+
+    Element::col()
+        .fill()
+        .bg(color(C_BG))
+        .child(build_title_bar(ui))
+        .child(body)
+        .child(status)
+}
+
+// ------------------------------------------------------------------ //
+//  托盘图标（32×32 抗锯齿圆形，直通 RGBA 非预乘）
+// ------------------------------------------------------------------ //
+fn tray_icon_rgba(hex: u32) -> Vec<u8> {
+    const S: i32 = 32;
+    let (cr, cg, cb) = (((hex >> 16) & 0xFF) as f32, ((hex >> 8) & 0xFF) as f32, (hex & 0xFF) as f32);
+    let (r_in, r_out) = (12.5f64, 14.2f64);
+    let center = (S as f64 - 1.0) / 2.0;
+    let mut out = vec![0u8; (S * S * 4) as usize];
+    for y in 0..S {
+        for x in 0..S {
+            let dx = x as f64 - center;
+            let dy = y as f64 - center;
+            let d = (dx * dx + dy * dy).sqrt();
+            let alpha = if d <= r_in {
+                1.0
+            } else if d < r_out {
+                1.0 - (d - r_in) / (r_out - r_in)
+            } else {
+                0.0
+            };
+            let i = ((y * S + x) * 4) as usize;
+            out[i] = cr as u8;
+            out[i + 1] = cg as u8;
+            out[i + 2] = cb as u8;
+            out[i + 3] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+fn make_tray_icons() -> [Vec<u8>; 5] {
+    [
+        tray_icon_rgba(C_GRAY),
+        tray_icon_rgba(C_ONLINE),
+        tray_icon_rgba(C_OFFLINE),
+        tray_icon_rgba(C_BUSY),
+        tray_icon_rgba(C_OTHER),
+    ]
 }
 
 // ------------------------------------------------------------------ //
@@ -988,9 +1577,9 @@ pub fn run() -> ! {
     let cfg = config::load();
     let shared = Arc::new(Mutex::new(Shared {
         log_text: String::new(),
-        log_dirty: false,
+        log_rev: 0,
         status: Status::Offline,
-        cfg,
+        cfg: cfg.clone(),
         manual_offline: false,
         medium: crate::netinfo::Medium::Unknown,
     }));
@@ -999,104 +1588,149 @@ pub fn run() -> ! {
     // 进程守护: 在窗口创建前孵化, 连启动期崩溃也被覆盖; --watched 实例不再孵化(防增殖)
     if crate::guard::is_watched() {
         push_log("🛡 由进程守护自动重启");
-    } else if shared.lock().unwrap().cfg.guard {
+    } else if cfg.guard {
         crate::guard::spawn(false);
     }
     // DNS 修复状态留痕(只读日志, 不提权; 与勾选不符时提示重新保存)
     if let Some(s) = crate::dnsfix::status() {
         push_log(&s);
-    } else if shared.lock().unwrap().cfg.dns_fix {
+    } else if cfg.dns_fix {
         push_log("⚠ 已勾选DNS修复但 hosts 无条目, 点[保存设置]重新应用");
     }
+    // 关机/注销/重启前先退出登录：windui 没有暴露主窗口 wndproc，
+    // 用隐藏消息窗口接收系统广播（与 headless 模式同一套实现）
+    crate::shutdown::watch(|| {
+        fire_shutdown_logout();
+    });
 
-    unsafe {
-        let hinst = GetModuleHandleW(std::ptr::null());
-        let class = w("SrunWin");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinst,
-            hIcon: LoadIconW(hinst, IDI_APPLICATION),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(WHITE_BRUSH),
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: class.as_ptr(),
-        };
-        if RegisterClassW(&wc) == 0 {
-            eprintln!("注册窗口类失败");
-            std::process::exit(1);
-        }
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            w("校园网自动登录").as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT, CW_USEDEFAULT, 470, 600,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            eprintln!("创建窗口失败");
-            std::process::exit(1);
-        }
-        HWND_MAIN.store(hwnd as isize, Ordering::SeqCst);
-        create_controls(hwnd);
-        // 预填配置
-        {
-            let g = shared.lock().unwrap();
-            let cfg = &g.cfg;
-            set_text(GetDlgItem(hwnd, ID_USER), &cfg.username);
-            set_text(GetDlgItem(hwnd, ID_PWD), &cfg.password);
-            set_text(GetDlgItem(hwnd, ID_SERVER), &cfg.server);
-            set_text(GetDlgItem(hwnd, ID_INTERVAL), &cfg.check_interval.to_string());
-            set_text(GetDlgItem(hwnd, ID_WIFI), &cfg.wifi_ssid);
-            let idx = DOMAINS.iter().position(|d| *d == cfg.domain).unwrap_or(0) as WPARAM;
-            SendMessageW(GetDlgItem(hwnd, ID_DOMAIN), CB_SETCURSEL, idx, 0);
-            let chk = if crate::autostart::enabled() { BST_CHECKED as WPARAM } else { 0 };
-            SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTO), BM_SETCHECK, chk, 0);
-            let g = if cfg.guard { BST_CHECKED as WPARAM } else { 0 };
-            SendMessageW(GetDlgItem(hwnd, ID_CHK_GUARD), BM_SETCHECK, g, 0);
-            let d = if cfg.dns_fix { BST_CHECKED as WPARAM } else { 0 };
-            SendMessageW(GetDlgItem(hwnd, ID_CHK_DNS), BM_SETCHECK, d, 0);
-        }
-        init_tray_icons();
-        // 登录瞬间 explorer 的通知区域往往还没建好: 后台带重试注册, 不阻塞首帧
-        spawn_tray_retry(hwnd);
-        // 监听 explorer 的 "TaskbarCreated" 广播, 任务栏重建后自动补回图标
-        TASKBAR_CREATED.store(
-            RegisterWindowMessageW(w("TaskbarCreated").as_ptr()),
-            Ordering::Relaxed,
-        );
-        SetTimer(hwnd, WM_TIMER_POLL, 500, None);
+    let domain_idx = DOMAINS.iter().position(|d| *d == cfg.domain).unwrap_or(0);
+    let auto_start = crate::autostart::enabled();
+    let ui = Ui(Rc::new(UiInner {
+        f_user: signal(cfg.username.clone()),
+        f_pwd: signal(cfg.password.clone()),
+        f_server: signal(cfg.server.clone()),
+        f_interval: signal(cfg.check_interval.to_string()),
+        f_wifi: signal(cfg.wifi_ssid.clone()),
+        f_domain: signal(domain_idx),
+        f_auto: signal(auto_start),
+        f_guard: signal(cfg.guard),
+        f_dns: signal(cfg.dns_fix),
+        about_open: signal(false),
+        status_text: signal(String::new()),
+        status_sub: signal(String::new()),
+        status: Cell::new(Status::Offline),
+        medium: Cell::new(crate::netinfo::Medium::Unknown),
+        manual: Cell::new(false),
+        log_seen_rev: Cell::new(shared.lock().unwrap().log_rev),
+        mem_mb: Cell::new(0.0),
+    }));
+    sync_status_signals(&ui);
 
-        // 启动监控线程
-        let (tx, rx) = mpsc::channel::<Cmd>();
-        let _ = CMD_TX.set(tx);
-        std::thread::spawn(move || worker_loop(shared, rx));
+    let icons = make_tray_icons();
+    let tray = Tray::new()
+        .tooltip("校园网登录 · 检测中")
+        .icon_rgba(32, 32, &icons[0])
+        .on_left_click(|ctx| ctx.show_window())
+        .on_double_click(|ctx| ctx.show_window())
+        .menu(vec![
+            TrayMenuItem::item("显示窗口", |ctx| ctx.show_window()),
+            TrayMenuItem::item("隐藏到托盘", |ctx| ctx.hide_window()),
+            TrayMenuItem::separator(),
+            TrayMenuItem::item("退出", |ctx| ctx.quit()),
+        ]);
 
-        // 静默启动进托盘
-        if std::env::args().any(|a| a == "--minimized") {
-            ShowWindow(hwnd, SW_HIDE);
-        } else {
-            ShowWindow(hwnd, SW_SHOW);
-        }
-        UpdateWindow(hwnd);
-
-        // 消息循环
-        let mut msg: MSG = std::mem::zeroed();
-        loop {
-            let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
-            if ret <= 0 {
-                break;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    let mut app = App::new("校园网自动登录", 560, 748)
+        .icon(
+            WindowIcon::from_image(&Image::from_png_bytes(include_bytes!("../app-icon-256.png")).unwrap())
+                .unwrap(),
+        )
+        .theme(app_theme())
+        .frameless()
+        .resizable(false)
+        .min_size(560, 748)
+        .bg(color(C_BG))
+        .escape_closes_window(false)
+        .screenshot_from_args()
+        .hide_on_minimize()
+        .tray(tray);
+    if minimized {
+        app = app.start_hidden();
     }
-    destroy_tray_icons();
+    let tray_handle = app.tray_handle();
+
+    // 全局快捷键：Esc 关闭「关于」对话框（不关闭窗口）
+    let ui_key = ui.clone();
+    app = app.on_shortcut(move |_ctx, ev| {
+        if ev.pressed && ev.key == Key::Escape && ui_key.about_open.get() {
+            ui_key.about_open.set(false);
+            return true;
+        }
+        false
+    });
+
+    // 500ms 轮询后台状态 / 日志版本；每 1s 更新内存读数
+    let ui_tick = ui.clone();
+    let tray_tick = tray_handle.clone();
+    let icons_tick = icons;
+    let mut tick: u64 = 0;
+    app = app.on_interval(Duration::from_millis(500), move |ctx| {
+        tick += 1;
+        let mut dirty = false;
+        let snap = SHARED
+            .get()
+            .and_then(|s| s.lock().ok().map(|g| (g.status, g.medium, g.manual_offline, g.log_rev)));
+        if let Some((st, med, man, lrev)) = snap {
+            let status_changed = tick == 1
+                || st != ui_tick.status.get()
+                || med != ui_tick.medium.get()
+                || man != ui_tick.manual.get();
+            if status_changed {
+                ui_tick.status.set(st);
+                ui_tick.medium.set(med);
+                ui_tick.manual.set(man);
+                sync_status_signals(&ui_tick);
+                let idx = status_icon_idx(st);
+                tray_tick.set_icon_rgba(32, 32, &icons_tick[idx]);
+                tray_tick.set_tooltip(format!("校园网登录 · {}", tray_status_text(&ui_tick)));
+                dirty = true;
+            }
+            if lrev != ui_tick.log_seen_rev.get() {
+                ui_tick.log_seen_rev.set(lrev);
+                dirty = true;
+            }
+        }
+        if tick % 2 == 0 {
+            let mb = private_mb();
+            if (mb * 10.0).round() != (ui_tick.mem_mb.get() * 10.0).round() {
+                ui_tick.mem_mb.set(mb);
+                dirty = true;
+            }
+        }
+        if dirty {
+            ctx.mark_dirty_all();
+        }
+    });
+
+    let main = build_main(&ui);
+    let about = build_about_dialog(&ui);
+    let root = Element::stack()
+        .fill()
+        .bg(color(C_BG))
+        .child(main)
+        .child(about);
+
+    app = app.content(root);
+
+    // 启动监控线程
+    let (tx, rx) = mpsc::channel::<Cmd>();
+    let _ = CMD_TX.set(tx);
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || worker_loop(sh, rx));
+    }
+
+    app.run();
+    // 关闭按钮 / 托盘「退出」：窗口销毁后结束进程（后台监控线程随之退出）
     std::process::exit(0);
 }

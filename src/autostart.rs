@@ -4,7 +4,7 @@
 //! 登录时 Shell 启动, 带 --minimized 静默进托盘(启动比任务计划晚数秒, 无感知差异)。
 
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const TASK_NAME: &str = "SrunAutoLogin";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -20,6 +20,8 @@ fn reg(args: &[&str]) -> bool {
     Command::new("reg")
         .args(args)
         .creation_flags(NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -50,6 +52,8 @@ fn run_schtasks(args: &[&str]) -> bool {
     Command::new("schtasks")
         .args(args)
         .creation_flags(NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)

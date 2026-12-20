@@ -1,6 +1,6 @@
-//! 关机/注销监听 —— headless 模式无主窗口, 用隐藏消息窗口接收
+//! 关机/注销监听 —— 用隐藏消息窗口接收系统广播（GUI 与 headless 共用）
 //! Windows 关机/注销/重启前会给所有顶层窗口发 WM_QUERYENDSESSION / WM_ENDSESSION。
-//! GUI 模式直接用主窗口 wndproc 处理, 不走这里。
+//! GUI 版的窗口由 windui 创建、未暴露 wndproc，故同样挂一个隐藏消息窗口兜底。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
