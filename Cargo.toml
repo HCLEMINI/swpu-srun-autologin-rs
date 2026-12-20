@@ -1,8 +1,9 @@
 [package]
 name = "srun"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
-description = "SWPU campus network auto-login (Rust)"
+description = "SWPU campus network auto-login (Rust + windui)"
+build = "build.rs"
 
 [dependencies]
 md-5 = "0.10"
@@ -10,6 +11,8 @@ sha1 = "0.10"
 hmac = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# windui 0.40.0（vendored）：已包含软件光栅单缓冲补丁与 UI 缩放封顶补丁
+windui = { path = "vendor/windui", default-features = false, features = ["i18n"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
@@ -19,6 +22,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
+    # GetProcessMemoryInfo / PROCESS_MEMORY_COUNTERS（状态栏内存用量显示）
+    "Win32_System_ProcessStatus",
     # ShellExecuteExW 被 windows-sys 元数据误标在 Registry feature 下
     "Win32_System_Registry",
     "Win32_NetworkManagement_WiFi",
@@ -30,7 +35,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
