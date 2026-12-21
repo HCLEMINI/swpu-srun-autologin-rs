@@ -1,11 +1,11 @@
 //! windui 0.40.0 界面 + 系统托盘 + 后台监控线程
 //!
 //! 功能与旧 Win32 原生 GUI 完全一致：状态显示 / 连接 / 断开 / 立即检测 /
-//! 账号与线路 / 间隔·自启·守护·DNS修复·WiFi / 运行日志 / 托盘最小化 / 关机注销。
+//! 账号与线路 / 间隔·自启·守护·DNS修复·WiFi / 运行日志 / 最小化到任务栏 / 关闭隐藏到托盘 / 关机注销。
 //!
 //! 性能取舍（面向 <10MB 私有内存）：
 //! - 使用 vendored windui 的「单缓冲软件光栅」补丁（省掉一份整窗后备缓冲）
-//! - UI 缩放封顶 125%（高分屏下把物理像素帧缓冲压到约一半）
+//! - 默认 150% 界面缩放（100%–175% 热切换，显式 override 绕过默认 125% 封顶）
 //! - 固定窗口尺寸（不提供最大化），帧缓冲大小恒定
 //! - 不主动聚焦任何输入框（避免启动即加载中文输入法 TSF，约省 6MB）
 //! - 自绘日志视图按行裁剪绘制，只复制最近 6 万字日志
@@ -1566,7 +1566,7 @@ fn build_about_dialog(ui: &Ui) -> Element {
         .child(Element::divider())
         .child(
             Element::label(
-                "保留全部原有能力：自动登录与断线重连、WiFi 自动连接、关机/注销前退出登录、进程守护、开机自启、校园邮箱 DNS 修复、系统托盘最小化。",
+                "保留全部原有能力：自动登录与断线重连、WiFi 自动连接、关机/注销前退出登录、进程守护、开机自启、校园邮箱 DNS 修复、系统托盘。",
             )
             .font_size(12.5)
             .fg(color(C_SUBTEXT)),
@@ -1597,7 +1597,7 @@ fn build_about_dialog(ui: &Ui) -> Element {
                 .width_match()
                 .cross(Align::Center)
                 .child(
-                    Element::label("最小化自动缩回托盘 · 关闭按钮退出程序")
+                    Element::label("【−】最小化到任务栏 · 【×】隐藏到托盘（托盘右键退出）")
                         .font_size(11.0)
                         .fg(color(C_MUTED)),
                 )
@@ -1782,7 +1782,8 @@ pub fn run() -> ! {
         .bg(color(C_BG))
         .escape_closes_window(false)
         .screenshot_from_args()
-        .hide_on_minimize()
+        // 【−】走系统标准最小化（任务栏可见、可点击还原）；【×】隐藏到托盘而不是退出（真正退出走托盘菜单）
+        .hide_on_close()
         .tray(tray)
         .single_instance(crate::instance::APP_ID, |_argv| {
             push_log("检测到重复启动，已唤起当前窗口");
@@ -1881,6 +1882,6 @@ pub fn run() -> ! {
     }
 
     app.run();
-    // 关闭按钮 / 托盘「退出」：窗口销毁后结束进程（后台监控线程随之退出）
+    // 托盘「退出」：窗口销毁后结束进程（后台监控线程随之退出）；【×】只是隐藏到托盘，不会走到这里
     std::process::exit(0);
 }
