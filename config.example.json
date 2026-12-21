@@ -7,5 +7,6 @@
   "check_interval": 20,
   "wifi_ssid": "SWPU-EDU",
   "guard": true,
-  "dns_fix": false
+  "dns_fix": false,
+  "ui_scale": 1.5
 }

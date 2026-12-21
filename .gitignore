@@ -6,7 +6,7 @@ target/
 
 # ── 运行时产物 ──
 srun_service.log
-release/srun.old-native.exe
+release/srun.old*.exe
 
 # ── X99 网络看门狗(借用 release 目录, 不属本项目) ──
 net_watchdog.ps1

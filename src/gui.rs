@@ -153,6 +153,56 @@ pub(crate) fn push_log(msg: &str) {
     crate::logger::append_line(&line);
 }
 
+// ------------------------------------------------------------------ //
+//  界面缩放（默认 150%，运行时可调 100%–175%）
+// ------------------------------------------------------------------ //
+fn apply_zoom(ui: &Ui, target: f32) -> f32 {
+    let target = config::clamp_ui_scale(target);
+    // 运行时缩放：windui 在事件分发返回后投递消息调整窗口尺寸与重绘
+    let actual = windui::platform::win32::set_active_ui_scale(Some(target)).unwrap_or(target);
+    ui.scale.set(actual);
+    ui.zoom_text.set(format!("{:.0}%", actual * 100.0));
+    // 立即持久化，下次启动保持所选比例（只写 shared 里的完整配置，不读未保存输入框）
+    let snapshot = SHARED.get().and_then(|s| {
+        s.lock().ok().map(|mut g| {
+            g.cfg.ui_scale = actual;
+            g.cfg.clone()
+        })
+    });
+    if let Some(cfg) = snapshot {
+        let _ = config::save(&cfg);
+    }
+    push_log(&format!("界面缩放: {:.0}%", actual * 100.0));
+    actual
+}
+
+/// 按档位缩放：dir > 0 放大，dir < 0 缩小；返回 (生效比例, 是否发生变化)
+fn step_zoom(ui: &Ui, dir: i32) -> (f32, bool) {
+    let cur = ui.scale.get();
+    let target = if dir > 0 {
+        ZOOM_LEVELS.iter().copied().find(|&s| s > cur + 0.005)
+    } else {
+        ZOOM_LEVELS.iter().copied().rev().find(|&s| s < cur - 0.005)
+    };
+    match target {
+        Some(t) => (apply_zoom(ui, t), true),
+        None => (cur, false),
+    }
+}
+
+fn on_zoom_step(ui: &Ui, dir: i32, ctx: &mut EventCtx) {
+    let (actual, changed) = step_zoom(ui, dir);
+    if changed {
+        ctx.toast_ok(&format!("界面缩放 {:.0}%", actual * 100.0));
+    } else if dir > 0 {
+        ctx.toast(&format!("已是最大缩放 {:.0}%", actual * 100.0));
+    } else {
+        ctx.toast(&format!("已是最小缩放 {:.0}%", actual * 100.0));
+    }
+    ctx.mark_layout_dirty();
+    ctx.mark_dirty_all();
+}
+
 fn set_status(s: Status) {
     if let Some(shared) = SHARED.get() {
         if let Ok(mut g) = shared.lock() {
@@ -434,7 +484,13 @@ struct UiInner {
     log_seen_rev: Cell<u64>,
     // 进程私有内存（MB）
     mem_mb: Cell<f64>,
+    // 当前界面缩放比例（1.0–1.75，默认 1.5）与缩放文字（100%–175%）
+    scale: Cell<f32>,
+    zoom_text: Signal<String>,
 }
+
+/// 界面缩放档位（100%–175%，默认 150%；最高档受 10 MB 内存预算约束）
+const ZOOM_LEVELS: [f32; 4] = [1.0, 1.25, 1.5, 1.75];
 
 fn status_colors(st: Status) -> (u32, u32) {
     match st {
@@ -637,7 +693,12 @@ impl Widget for StatusBar {
         let ts_b = TextStyle::new(11.5).with_weight(600);
 
         let mem_mb = private_mb();
-        let right_text = format!("内存 {:.1} MB  ·  windui {}", mem_mb, windui::VERSION);
+        let right_text = format!(
+            "缩放 {:.0}%  ·  内存 {:.1} MB  ·  windui {}",
+            self.ui.scale.get() * 100.0,
+            mem_mb,
+            windui::VERSION
+        );
         let right_w = canvas.text_advance(&right_text, &ts) as i32;
         let right_x = bounds.right() - 14 - right_w;
         canvas.draw_text(
@@ -1140,6 +1201,7 @@ fn on_save(ui: &Ui, ctx: &mut EventCtx) {
         wifi_ssid,
         guard,
         dns_fix,
+        ui_scale: ui.scale.get(),
     };
     let _ = config::save(&cfg);
     let mut was_manual = false;
@@ -1390,7 +1452,46 @@ fn build_monitor_card(ui: &Ui) -> Element {
                 .tooltip("把 mail.swpu.edu.cn 公网 IP 固定进 hosts（需要一次管理员授权）"),
         );
 
-    card("监控与自启", Some(save_btn), vec![row1, row2])
+    let ui_minus = ui.clone();
+    let ui_plus = ui.clone();
+    let row3 = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(8)
+        .child(field_label("界面缩放", 62))
+        .child(
+            Element::button("−")
+                .small()
+                .neutral()
+                .outline_soft()
+                .corner(8.0)
+                .tooltip("缩小界面（Ctrl+-）")
+                .on_click(move |ctx| on_zoom_step(&ui_minus, -1, ctx)),
+        )
+        .child(
+            Element::label(TextContent::from(ui.zoom_text.clone()))
+                .font_size(12.5)
+                .font_weight(600)
+                .fg(color(C_TEXT))
+                .width(46),
+        )
+        .child(
+            Element::button("+")
+                .small()
+                .neutral()
+                .outline_soft()
+                .corner(8.0)
+                .tooltip("放大界面（Ctrl+=）")
+                .on_click(move |ctx| on_zoom_step(&ui_plus, 1, ctx)),
+        )
+        .child(
+            Element::label("默认 150% · 可调 100%–175% · Ctrl+= / Ctrl+- / Ctrl+0")
+                .font_size(10.5)
+                .fg(color(C_MUTED)),
+        )
+        .child(Element::flex_spacer());
+
+    card("监控与自启", Some(save_btn), vec![row1, row2, row3])
 }
 
 fn build_log_card() -> Element {
@@ -1472,7 +1573,14 @@ fn build_about_dialog(ui: &Ui) -> Element {
         )
         .child(
             Element::label(
-                "界面由 windui 软件光栅自绘：单缓冲 + UI 缩放封顶 125% + 固定窗口尺寸 + 不主动聚焦输入框，空闲时私有内存保持在 10 MB 以内。",
+                "仅支持单实例运行（不能多开）：重复启动会唤起已有窗口；GUI 与 --headless 共用同一把互斥锁。",
+            )
+            .font_size(12.5)
+            .fg(color(C_SUBTEXT)),
+        )
+        .child(
+            Element::label(
+                "界面由 windui 软件光栅自绘：单缓冲 + 固定窗口尺寸 + 不主动聚焦输入框，默认 150% 界面缩放（可调 100%–175%），各档位空闲私有内存均保持在 10 MB 以内。",
             )
             .font_size(12.5)
             .fg(color(C_SUBTEXT)),
@@ -1574,7 +1682,27 @@ fn make_tray_icons() -> [Vec<u8>; 5] {
 //  入口
 // ------------------------------------------------------------------ //
 pub fn run() -> ! {
+    // 单实例：--screenshot 离屏渲染只做视觉验证，不占用实例锁；其余 GUI 启动先仲裁
+    let is_screenshot = std::env::args().any(|a| a == "--screenshot");
+    if !is_screenshot {
+        if !crate::instance::acquire() {
+            // 已有实例：若首实例是 GUI（windui 单实例监听已就绪），转发本次参数并唤起窗口
+            if windui::claim_instance(crate::instance::APP_ID) == windui::InstanceRole::Handoff {
+                std::process::exit(0);
+            }
+            // 否则多半是 --headless 后台服务在运行
+            crate::instance::show_already_running();
+            std::process::exit(0);
+        }
+        if windui::claim_instance(crate::instance::APP_ID) == windui::InstanceRole::Handoff {
+            std::process::exit(0);
+        }
+    }
+
     let cfg = config::load();
+    // 初始界面缩放（默认 150%）：建窗前写入覆盖值，窗口按此比例创建
+    let init_scale = config::clamp_ui_scale(cfg.ui_scale);
+    windui::platform::win32::set_ui_scale_override(Some(init_scale));
     let shared = Arc::new(Mutex::new(Shared {
         log_text: String::new(),
         log_rev: 0,
@@ -1623,6 +1751,8 @@ pub fn run() -> ! {
         manual: Cell::new(false),
         log_seen_rev: Cell::new(shared.lock().unwrap().log_rev),
         mem_mb: Cell::new(0.0),
+        scale: Cell::new(init_scale),
+        zoom_text: signal(format!("{:.0}%", init_scale * 100.0)),
     }));
     sync_status_signals(&ui);
 
@@ -1653,15 +1783,35 @@ pub fn run() -> ! {
         .escape_closes_window(false)
         .screenshot_from_args()
         .hide_on_minimize()
-        .tray(tray);
+        .tray(tray)
+        .single_instance(crate::instance::APP_ID, |_argv| {
+            push_log("检测到重复启动，已唤起当前窗口");
+        });
     if minimized {
         app = app.start_hidden();
     }
     let tray_handle = app.tray_handle();
 
-    // 全局快捷键：Esc 关闭「关于」对话框（不关闭窗口）
+    // 全局快捷键：Ctrl+= / Ctrl+- 逐档缩放界面，Ctrl+0 恢复默认 150%；Esc 关闭「关于」对话框（不关闭窗口）
     let ui_key = ui.clone();
     app = app.on_shortcut(move |_ctx, ev| {
+        if ev.pressed && ev.ctrl {
+            match ev.key {
+                Key::Other(0xBB) | Key::NumpadAdd => {
+                    let _ = step_zoom(&ui_key, 1);
+                    return true;
+                }
+                Key::Other(0xBD) | Key::NumpadSubtract => {
+                    let _ = step_zoom(&ui_key, -1);
+                    return true;
+                }
+                Key::Other(0x30) | Key::Char('0') => {
+                    apply_zoom(&ui_key, config::DEFAULT_UI_SCALE);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if ev.pressed && ev.key == Key::Escape && ui_key.about_open.get() {
             ui_key.about_open.set(false);
             return true;

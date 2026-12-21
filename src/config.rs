@@ -26,6 +26,9 @@ pub struct Config {
     /// 校园邮箱 DNS 修复: 把 mail.swpu.edu.cn 公网 IP 固定进 hosts(校园 DNS 会返回路由不到的内网 IP)
     #[serde(default)]
     pub dns_fix: bool,
+    /// 界面缩放比例（1.0–1.75，默认 1.5 = 150%）
+    #[serde(default = "d_ui_scale")]
+    pub ui_scale: f32,
 }
 
 fn d_server() -> String {
@@ -46,6 +49,24 @@ fn d_wifi_ssid() -> String {
 fn d_guard() -> bool {
     true
 }
+fn d_ui_scale() -> f32 {
+    1.5
+}
+
+/// 默认界面缩放比例（150%）
+pub const DEFAULT_UI_SCALE: f32 = 1.5;
+pub const MIN_UI_SCALE: f32 = 1.0;
+/// 最高档 175%：帧缓冲随缩放比例平方增长，200% 会使空闲私有内存略超 10 MB，故封顶 175%
+pub const MAX_UI_SCALE: f32 = 1.75;
+
+/// 把任意输入夹到合法缩放范围；非有限值回落到默认 150%
+pub fn clamp_ui_scale(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+    } else {
+        DEFAULT_UI_SCALE
+    }
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -59,6 +80,7 @@ impl Default for Config {
             wifi_ssid: d_wifi_ssid(),
             guard: d_guard(),
             dns_fix: false,
+            ui_scale: d_ui_scale(),
         }
     }
 }
@@ -75,7 +97,8 @@ pub fn config_path() -> PathBuf {
 pub fn load() -> Config {
     let p = config_path();
     if let Ok(s) = std::fs::read_to_string(&p) {
-        if let Ok(c) = serde_json::from_str(&s) {
+        if let Ok(mut c) = serde_json::from_str::<Config>(&s) {
+            c.ui_scale = clamp_ui_scale(c.ui_scale);
             return c;
         }
         eprintln!("[config] 解析失败, 使用默认配置: {}", p.display());
