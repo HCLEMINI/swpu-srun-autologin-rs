@@ -290,6 +290,11 @@ fn main() {
     if args.iter().any(|a| a == "--selftest") {
         cmd_selftest();
     } else if args.iter().any(|a| a == "--headless") {
+        // 单实例：与 GUI 共用全局互斥锁，已有 GUI / headless 实例运行时不再重复启动
+        if !instance::acquire() {
+            hlog("[headless] 检测到已有实例在运行，单实例模式退出");
+            std::process::exit(0);
+        }
         run_headless();
     } else if args.iter().any(|a| a == "--check") {
         std::process::exit(cmd_check());
@@ -311,6 +316,7 @@ mod autostart;
 mod dnsfix;
 mod guard;
 mod gui;
+mod instance;
 mod logger;
 mod netinfo;
 mod shutdown;
