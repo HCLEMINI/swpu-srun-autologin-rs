@@ -279,6 +279,11 @@ fn main() {
     if args.iter().any(|a| a == "--dnsfix-remove") {
         std::process::exit(crate::dnsfix::remove_child());
     }
+    // 物理网络切换子模式: 由 --media-set 提权重入调用, 只开关有线网卡后立即退出
+    if let Some(i) = args.iter().position(|a| a == "--media-set") {
+        let t = args.get(i + 1).map(String::as_str).unwrap_or("");
+        std::process::exit(crate::media::child(t));
+    }
     // 看门狗模式: srun --watchdog <pid> [--headless] —— 守护指定进程, 异常退出自动重启
     if let Some(i) = args.iter().position(|a| a == "--watchdog") {
         let pid: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -318,5 +323,6 @@ mod guard;
 mod gui;
 mod instance;
 mod logger;
+mod media;
 mod netinfo;
 mod shutdown;
