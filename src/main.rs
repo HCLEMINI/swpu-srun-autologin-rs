@@ -301,6 +301,26 @@ fn main() {
             std::process::exit(0);
         }
         run_headless();
+    } else if args.iter().any(|a| a == "--media-status") {
+        // 诊断: 打印当前出口介质判定结果
+        let src_ip = {
+            let s = std::net::UdpSocket::bind("0.0.0.0:0").ok();
+            let ip = s.as_ref().and_then(|s| {
+                s.connect("223.5.5.5:80").ok()?;
+                s.local_addr().ok().map(|a| a.ip().to_string())
+            });
+            ip.unwrap_or_default()
+        };
+        println!("source_ip = {}", src_ip);
+        println!("active_medium = {:?}", crate::media::active_medium());
+        println!("medium_of_ip = {:?}", crate::netinfo::medium_of_ip(&src_ip));
+        println!("target(@yd) = {:?}", crate::media::target_for_domain("@yd"));
+        println!("target(@ydyx) = {:?}", crate::media::target_for_domain("@ydyx"));
+        let c = crate::config::load();
+        println!("config.path = {}", crate::config::config_path().display());
+        println!("config.domain = {:?} user_len={} wifi={:?} ui_scale={} interval={} guard={} dns_fix={}",
+            c.domain, c.username.len(), c.wifi_ssid, c.ui_scale, c.check_interval, c.guard, c.dns_fix);
+        std::process::exit(0);
     } else if args.iter().any(|a| a == "--check") {
         std::process::exit(cmd_check());
     } else if args.iter().any(|a| a == "--login") {

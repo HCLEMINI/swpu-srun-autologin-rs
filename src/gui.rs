@@ -1133,7 +1133,7 @@ fn card(title: &str, right: Option<Element>, body: Vec<Element>) -> Element {
     col
 }
 
-/// 线路选择联动物理网络: 移动无线(@yd) → WiFi; 移动有线(@dyyx) → 以太网。
+/// 线路选择联动物理网络: 移动无线(@yd) → WiFi; 移动有线(@ydyx) → 以太网。
 /// 已在目标介质时零动作(不弹提权); 需要切换时后台线程执行, 完成后未认证立即触发登录。
 fn spawn_medium_switch(target: crate::netinfo::Medium, domain: &str, announce: bool) {
     let zh = match target {
@@ -1141,7 +1141,8 @@ fn spawn_medium_switch(target: crate::netinfo::Medium, domain: &str, announce: b
         crate::netinfo::Medium::Wireless => "无线(WiFi)",
         crate::netinfo::Medium::Unknown => return,
     };
-    if crate::media::active_medium() == target {
+    let cur = crate::media::active_medium();
+    if cur == target {
         if announce {
             push_log(&format!("ℹ 当前已经在{}网络", zh));
         }
@@ -1149,8 +1150,8 @@ fn spawn_medium_switch(target: crate::netinfo::Medium, domain: &str, announce: b
     }
     let domain = domain.to_string();
     std::thread::spawn(move || {
-        let _guard = MEDIA_SWITCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         push_log(&format!("🔄 线路 {} → 切换物理网络: {}", domain, zh));
+        let _guard = MEDIA_SWITCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match crate::media::switch(target) {
             Ok(true) => push_log(&format!("✓ 已切换到{}网络", zh)),
             Ok(false) => {}
@@ -1198,7 +1199,7 @@ fn on_connect(ui: &Ui, ctx: &mut EventCtx) {
         }
         push_log(&format!("线路已切换: {}", d));
     }
-    // 线路联动物理网络: 移动无线(@yd) → WiFi, 移动有线(@dyyx) → 以太网
+    // 线路联动物理网络: 移动无线(@yd) → WiFi, 移动有线(@ydyx) → 以太网
     if let Some(target) = crate::media::target_for_domain(d) {
         spawn_medium_switch(target, d, true);
     } else if let Some(tx) = CMD_TX.get() {
@@ -1951,7 +1952,7 @@ pub fn run() -> ! {
         let sh = shared.clone();
         std::thread::spawn(move || worker_loop(sh, rx));
     }
-    // 启动时按已保存线路同步物理网络(@yd=无线 / @dyyx=有线); 已是目标介质则零动作
+    // 启动时按已保存线路同步物理网络(@yd=无线 / @ydyx=有线); 已是目标介质则零动作
     if let Some(target) = crate::media::target_for_domain(&cfg.domain) {
         spawn_medium_switch(target, &cfg.domain, false);
     }
