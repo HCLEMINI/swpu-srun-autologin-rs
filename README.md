@@ -100,16 +100,18 @@ srun.exe --headless     # 无界面服务(后台常驻连网)
 
 | 下拉显示 | 后缀 | 说明 |
 |------|------|------|
-| 移动无线 · @yd | `@yd` | 校园 WiFi |
-| 移动有线 · @ydyx | `@ydyx` | **插网线的真正有线网络** |
-| 电信 · @dxwx | `@dxwx` | 电信线路 |
-| 学生 · @stu | `@stu` | 学生线路 |
-| 教师 · @tch | `@tch` | 教师线路 |
+| 移动无线 · @yd | `@yd` | 校园 WiFi —— **选它自动切到无线：确保 WiFi 已连上后禁用「以太网」网卡** |
+| 移动有线 · @ydyx | `@ydyx` | **插网线的真正有线网络** —— **选它自动启用「以太网」网卡并改走有线** |
+| 电信 · @dxwx | `@dxwx` | 电信线路（只改后缀，不动物理网卡） |
+| 学生 · @stu | `@stu` | 学生线路（只改后缀，不动物理网卡） |
+| 教师 · @tch | `@tch` | 教师线路（只改后缀，不动物理网卡） |
+
+> 🔌 **线路联动物理网络**：在 GUI 里改「线路」下拉即刻生效（无需再点保存），程序在后台以管理员（UAC/runas，提权子进程 `--media-set wired|wireless`）启用/禁用有线网卡；已是目标介质时零动作不弹权限。切到无线时先确认 WiFi 已关联成功才会禁用有线（连不上 WiFi 就不动有线，避免断网）；切换完成后若尚未认证会自动登录一次。启动时也会按 `config.json` 里的 `domain` 静默同步一次。
 
 ## 目录结构
 
 ```
-├── src/            # main/crypto/http/srun/config/gui/instance/windui 界面 + wifi/shutdown/autostart/logger/guard/dnsfix
+├── src/            # main/crypto/http/srun/config/gui/instance/windui 界面 + wifi/shutdown/autostart/logger/guard/dnsfix/media
 ├── vendor/windui/  # windui 0.40.0（含单缓冲 + UI 缩放补丁）
 ├── docs/           # 排查记录 + 界面截图
 ├── release/        # 成品 srun.exe(运行时需同目录 config.json)

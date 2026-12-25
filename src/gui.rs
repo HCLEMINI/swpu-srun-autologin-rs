@@ -95,6 +95,8 @@ pub struct Shared {
 
 static SHARED: OnceLock<Arc<Mutex<Shared>>> = OnceLock::new();
 static CMD_TX: OnceLock<mpsc::Sender<Cmd>> = OnceLock::new();
+/// 物理网络切换串行锁(连点下拉框时按顺序执行, 避免并发提权打架)
+static MEDIA_SWITCH_LOCK: Mutex<()> = Mutex::new(());
 
 const DOMAINS: [&str; 5] = ["@yd", "@ydyx", "@dxwx", "@stu", "@tch"];
 const DOMAIN_NAMES: [&str; 5] = ["移动无线 · @yd", "移动有线 · @ydyx", "电信 · @dxwx", "学生 · @stu", "教师 · @tch"];
@@ -1131,6 +1133,46 @@ fn card(title: &str, right: Option<Element>, body: Vec<Element>) -> Element {
     col
 }
 
+/// 线路选择联动物理网络: 移动无线(@yd) → WiFi; 移动有线(@ydyx) → 以太网。
+/// 已在目标介质时零动作(不弹提权); 需要切换时后台线程执行, 完成后未认证立即触发登录。
+fn spawn_medium_switch(target: crate::netinfo::Medium, domain: &str, announce: bool) {
+    let zh = match target {
+        crate::netinfo::Medium::Wired => "有线(以太网)",
+        crate::netinfo::Medium::Wireless => "无线(WiFi)",
+        crate::netinfo::Medium::Unknown => return,
+    };
+    let cur = crate::media::active_medium();
+    if cur == target {
+        if announce {
+            push_log(&format!("ℹ 当前已经在{}网络", zh));
+        }
+        return;
+    }
+    let domain = domain.to_string();
+    std::thread::spawn(move || {
+        push_log(&format!("🔄 线路 {} → 切换物理网络: {}", domain, zh));
+        let _guard = MEDIA_SWITCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match crate::media::switch(target) {
+            Ok(true) => push_log(&format!("✓ 已切换到{}网络", zh)),
+            Ok(false) => {}
+            Err(e) => {
+                push_log(&format!("⚠ 切换{}网络失败: {}", zh, e));
+                return;
+            }
+        }
+        // 切换介质后出口 IP 已变: 未认证则立刻登录(不等下个检测周期)
+        let server = SHARED
+            .get()
+            .and_then(|s| s.lock().ok().map(|g| g.cfg.server.clone()))
+            .unwrap_or_default();
+        if !server.is_empty() && srun::probe(&server).0 == srun::NetState::NeedLogin {
+            if let Some(tx) = CMD_TX.get() {
+                let _ = tx.send(Cmd::Login);
+            }
+        }
+    });
+}
+
 fn on_connect(ui: &Ui, ctx: &mut EventCtx) {
     // 线路以界面当前所选为准: 只改下拉框不点[保存设置]时也立即生效
     let sel = ui.f_domain.get().min(DOMAINS.len() - 1);
@@ -1157,7 +1199,10 @@ fn on_connect(ui: &Ui, ctx: &mut EventCtx) {
         }
         push_log(&format!("线路已切换: {}", d));
     }
-    if let Some(tx) = CMD_TX.get() {
+    // 线路联动物理网络: 移动无线(@yd) → WiFi, 移动有线(@ydyx) → 以太网
+    if let Some(target) = crate::media::target_for_domain(d) {
+        spawn_medium_switch(target, d, true);
+    } else if let Some(tx) = CMD_TX.get() {
         let _ = tx.send(Cmd::Login);
     }
     sync_status_signals(ui);
@@ -1395,7 +1440,7 @@ fn build_account_card(ui: &Ui) -> Element {
         .child(
             Element::dropdown(DOMAIN_NAMES.to_vec(), ui.f_domain.clone())
                 .width(148)
-                .tooltip("运营商线路：移动无线 / 移动有线 / 电信 / 学生 / 教师"),
+                .tooltip("运营商线路：选「移动无线」自动切到 WiFi；选「移动有线」自动切到网线；其余仅改后缀"),
         )
         .child(field_label("服务器", 44))
         .child(
@@ -1825,9 +1870,36 @@ pub fn run() -> ! {
     let tray_tick = tray_handle.clone();
     let icons_tick = icons;
     let mut tick: u64 = 0;
+    let mut last_dom_idx: usize = domain_idx;
     app = app.on_interval(Duration::from_millis(500), move |ctx| {
         tick += 1;
         let mut dirty = false;
+        // 线路下拉框变化 → 立即落盘并联动切换物理网络(不用再点[保存设置])
+        let dom_idx = ui_tick.f_domain.get().min(DOMAINS.len() - 1);
+        if dom_idx != last_dom_idx {
+            last_dom_idx = dom_idx;
+            let d = DOMAINS[dom_idx];
+            let mut changed = false;
+            let snapshot = SHARED.get().and_then(|s| {
+                s.lock().ok().map(|mut g| {
+                    if g.cfg.domain != d {
+                        g.cfg.domain = d.to_string();
+                        changed = true;
+                    }
+                    g.cfg.clone()
+                })
+            });
+            if changed {
+                if let Some(cfg) = snapshot {
+                    let _ = config::save(&cfg);
+                }
+                push_log(&format!("线路已切换: {}", d));
+            }
+            if let Some(target) = crate::media::target_for_domain(d) {
+                spawn_medium_switch(target, d, true);
+            }
+            dirty = true;
+        }
         let snap = SHARED
             .get()
             .and_then(|s| s.lock().ok().map(|g| (g.status, g.medium, g.manual_offline, g.log_rev)));
@@ -1879,6 +1951,10 @@ pub fn run() -> ! {
     {
         let sh = shared.clone();
         std::thread::spawn(move || worker_loop(sh, rx));
+    }
+    // 启动时按已保存线路同步物理网络(@yd=无线 / @ydyx=有线); 已是目标介质则零动作
+    if let Some(target) = crate::media::target_for_domain(&cfg.domain) {
+        spawn_medium_switch(target, &cfg.domain, false);
     }
 
     app.run();

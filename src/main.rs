@@ -279,6 +279,11 @@ fn main() {
     if args.iter().any(|a| a == "--dnsfix-remove") {
         std::process::exit(crate::dnsfix::remove_child());
     }
+    // 物理网络切换子模式: 由 --media-set 提权重入调用, 只开关有线网卡后立即退出
+    if let Some(i) = args.iter().position(|a| a == "--media-set") {
+        let t = args.get(i + 1).map(String::as_str).unwrap_or("");
+        std::process::exit(crate::media::child(t));
+    }
     // 看门狗模式: srun --watchdog <pid> [--headless] —— 守护指定进程, 异常退出自动重启
     if let Some(i) = args.iter().position(|a| a == "--watchdog") {
         let pid: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -296,6 +301,26 @@ fn main() {
             std::process::exit(0);
         }
         run_headless();
+    } else if args.iter().any(|a| a == "--media-status") {
+        // 诊断: 打印当前出口介质判定结果
+        let src_ip = {
+            let s = std::net::UdpSocket::bind("0.0.0.0:0").ok();
+            let ip = s.as_ref().and_then(|s| {
+                s.connect("223.5.5.5:80").ok()?;
+                s.local_addr().ok().map(|a| a.ip().to_string())
+            });
+            ip.unwrap_or_default()
+        };
+        println!("source_ip = {}", src_ip);
+        println!("active_medium = {:?}", crate::media::active_medium());
+        println!("medium_of_ip = {:?}", crate::netinfo::medium_of_ip(&src_ip));
+        println!("target(@yd) = {:?}", crate::media::target_for_domain("@yd"));
+        println!("target(@ydyx) = {:?}", crate::media::target_for_domain("@ydyx"));
+        let c = crate::config::load();
+        println!("config.path = {}", crate::config::config_path().display());
+        println!("config.domain = {:?} user_len={} wifi={:?} ui_scale={} interval={} guard={} dns_fix={}",
+            c.domain, c.username.len(), c.wifi_ssid, c.ui_scale, c.check_interval, c.guard, c.dns_fix);
+        std::process::exit(0);
     } else if args.iter().any(|a| a == "--check") {
         std::process::exit(cmd_check());
     } else if args.iter().any(|a| a == "--login") {
@@ -318,5 +343,6 @@ mod guard;
 mod gui;
 mod instance;
 mod logger;
+mod media;
 mod netinfo;
 mod shutdown;
