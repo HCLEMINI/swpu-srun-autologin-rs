@@ -10,7 +10,7 @@
 use std::net::UdpSocket;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -58,9 +58,10 @@ pub fn switch(target: Medium) -> Result<bool, String> {
             } else {
                 cfg.wifi_ssid.trim().to_string()
             };
-            if !crate::wifi::ensure(&ssid)? {
-                std::thread::sleep(Duration::from_secs(3)); // 等关联+DHCP
-            }
+            // ensure 返回 Ok(false) 只表示刚发起 WlanConnect, 不代表已经关联/DHCP 成功;
+            // 先等到目标 SSID 真正关联且 WLAN 拿到可用 IPv4+默认网关, 再禁用有线, 失败不动有线
+            crate::wifi::ensure(&ssid)?;
+            wait_wireless_ready(&ssid, 20)?;
             elevated_run("--media-set wireless")?;
             wait_medium(Medium::Wireless, 12)
         }
@@ -69,6 +70,28 @@ pub fn switch(target: Medium) -> Result<bool, String> {
             wait_medium(Medium::Wired, 25) // 首次启用网卡后 DHCP 拿地址可能较慢, 给足 25s
         }
         Medium::Unknown => Err("未知的目标网络类型".into()),
+    }
+}
+
+/// 等 WiFi 真正就绪(已关联目标 SSID + 无线网卡已拿到非 APIPA IPv4 与默认网关)。
+/// 还没禁用有线时调用: 超时直接报错返回, 保证「WiFi 没连上就不动有线」。
+fn wait_wireless_ready(ssid: &str, secs: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let associated = matches!(
+            crate::wifi::current_ssid(),
+            Ok(Some(cur)) if cur.eq_ignore_ascii_case(ssid)
+        );
+        if associated && crate::netinfo::medium_ready(Medium::Wireless) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "WiFi「{}」未就绪(未关联或未拿到地址)，已保持有线不变",
+                ssid
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 

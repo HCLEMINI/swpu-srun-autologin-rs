@@ -1134,7 +1134,8 @@ fn card(title: &str, right: Option<Element>, body: Vec<Element>) -> Element {
 }
 
 /// 线路选择联动物理网络: 移动无线(@yd) → WiFi; 移动有线(@ydyx) → 以太网。
-/// 已在目标介质时零动作(不弹提权); 需要切换时后台线程执行, 完成后未认证立即触发登录。
+/// 已在目标介质时切网卡零动作(不弹提权); 用户手动点[连接]/改线路(announce=true)仍会立即触发登录。
+/// 需要切换时后台线程执行, 完成后未认证立即触发登录。
 fn spawn_medium_switch(target: crate::netinfo::Medium, domain: &str, announce: bool) {
     let zh = match target {
         crate::netinfo::Medium::Wired => "有线(以太网)",
@@ -1145,6 +1146,10 @@ fn spawn_medium_switch(target: crate::netinfo::Medium, domain: &str, announce: b
     if cur == target {
         if announce {
             push_log(&format!("ℹ 当前已经在{}网络", zh));
+            // 物理网络已就位也要登录：否则手动[断开]后在 @yd/@ydyx 上点[连接]会没反应
+            if let Some(tx) = CMD_TX.get() {
+                let _ = tx.send(Cmd::Login);
+            }
         }
         return;
     }

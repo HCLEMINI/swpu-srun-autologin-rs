@@ -314,6 +314,8 @@ fn main() {
         println!("source_ip = {}", src_ip);
         println!("active_medium = {:?}", crate::media::active_medium());
         println!("medium_of_ip = {:?}", crate::netinfo::medium_of_ip(&src_ip));
+        println!("wireless_ready = {}", crate::netinfo::medium_ready(crate::netinfo::Medium::Wireless));
+        println!("wired_ready = {}", crate::netinfo::medium_ready(crate::netinfo::Medium::Wired));
         println!("target(@yd) = {:?}", crate::media::target_for_domain("@yd"));
         println!("target(@ydyx) = {:?}", crate::media::target_for_domain("@ydyx"));
         let c = crate::config::load();
