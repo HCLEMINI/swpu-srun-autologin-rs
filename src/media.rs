@@ -1,5 +1,5 @@
 //! 物理网络切换 —— 让界面「线路」选择真正决定走有线还是无线。
-//! 映射: 移动无线(@yd) → WiFi; 移动有线(@dyyx) → 以太网。
+//! 映射: 移动无线(@yd) → WiFi; 移动有线(@ydyx) → 以太网。
 //! 做法: 无线目标先确保 WiFi 已连接(连不上不动有线, 防断网), 再禁用有线网卡;
 //!       有线目标启用有线网卡(无线保持连接作备用, Windows 按跃点自动优先有线)。
 //! 权限: 禁用/启用网卡需要管理员 —— 与 dnsfix 同套路, 父进程 runas 提权重入自身
@@ -24,7 +24,7 @@ const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW(与 autostart.rs 同款)
 pub fn target_for_domain(domain: &str) -> Option<Medium> {
     match domain {
         "@yd" => Some(Medium::Wireless),
-        "@dyyx" => Some(Medium::Wired),
+        "@ydyx" => Some(Medium::Wired),
         _ => None,
     }
 }
@@ -66,7 +66,7 @@ pub fn switch(target: Medium) -> Result<bool, String> {
         }
         Medium::Wired => {
             elevated_run("--media-set wired")?;
-            wait_medium(Medium::Wired, 15)
+            wait_medium(Medium::Wired, 25) // 首次启用网卡后 DHCP 拿地址可能较慢, 给足 25s
         }
         Medium::Unknown => Err("未知的目标网络类型".into()),
     }
